@@ -3,6 +3,7 @@
 //   rom:   -> private/extract/romfs (the RomFS with the update applied)
 //   save:  -> private/user/save/<mount>
 //   cache: -> private/user/cache<index>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <filesystem>
@@ -18,6 +19,7 @@
 #endif
 
 #include <nx/runtime.h>
+#include <nx/yaz0_guard.h>
 
 #include "platform.h"
 #include "recomp_paths.h"
@@ -47,6 +49,8 @@ constexpr uint32_t kOk = 0;
 constexpr uint32_t kPathNotFound = 0x202;       // fs 1
 constexpr uint32_t kPathAlreadyExists = 0x402;  // fs 2
 constexpr uint32_t kTargetNotFound = 0x2EE202;  // fs 6001-ish: generic "not mounted"
+constexpr uint32_t kInvalidOffset = (6061u << 9) | 2;
+constexpr uint32_t kReadFailed = (4001u << 9) | 2;
 constexpr uint32_t kReadOnly = (6300u << 9) | 2;  // unsupported operation on this filesystem
 
 std::mutex g_fs;
@@ -59,6 +63,7 @@ struct File {
     FILE* f;
     std::string path;
     bool writable;
+    std::atomic<int64_t> last_known_size{-1};
     File(FILE* file, std::string p, bool write = false) : f(file), path(std::move(p)), writable(write) {}
     File(const File&) = delete;  // owns the FILE: one instance only
     File& operator=(const File&) = delete;
@@ -303,19 +308,42 @@ void GetFileSize(CPU& c) {  // (s64* out, FileHandle)
         c.x[0] = kTargetNotFound;
         return;
     }
-    std::lock_guard lk(g_fs);  // the FILE position is shared with writers
     FILE* f = file->f;
+    int64_t size = -1;
+#if defined(_WIN32)
+    _lock_file(f);
+    int64_t cur = _ftelli64_nolock(f);
+    if (_fseeki64_nolock(f, 0, SEEK_END) == 0) {
+        size = _ftelli64_nolock(f);
+        _fseeki64_nolock(f, cur, SEEK_SET);
+    }
+    _unlock_file(f);
+#else
+    flockfile(f);
     int64_t cur = plat::ftell64(f);
-    plat::fseek64(f, 0, SEEK_END);
-    st<int64_t>(c.x[0], plat::ftell64(f));
-    if (g_trace) log("fs: size %s = %lld", file->path.c_str(), (long long)ld<int64_t>(c.x[0]));
-    plat::fseek64(f, cur, SEEK_SET);
+    if (plat::fseek64(f, 0, SEEK_END) == 0) {
+        size = plat::ftell64(f);
+        plat::fseek64(f, cur, SEEK_SET);
+    }
+    funlockfile(f);
+#endif
+    if (size < 0) {
+        c.x[0] = kReadFailed;
+        return;
+    }
+    file->last_known_size.store(size, std::memory_order_relaxed);
+    st<int64_t>(c.x[0], size);
+    if (g_trace) log("fs: size %s = %lld", file->path.c_str(), (long long)size);
     c.x[0] = kOk;
 }
 
-uint64_t read_at(const File& file, int64_t off, uint64_t buf, uint64_t size) {
+uint64_t read_at(const File& file, int64_t off, uint64_t buf, uint64_t size, bool& ok) {
+    ok = false;
+    if (off < 0 || (!buf && size)) return 0;
     uint64_t t0 = plat::monotonic_ns();
     uint64_t n = plat::read_at(file.f, off, reinterpret_cast<void*>(buf), size);
+    ok = !(n == 0 && size > 0 && std::ferror(file.f));
+    fs_note_read(file.path, buf, off, size, n, file.last_known_size.load(std::memory_order_relaxed));
     uint64_t ms = (plat::monotonic_ns() - t0) / 1'000'000;
     if (g_trace) log("fs: read %s at %lld size %llu -> %llu", file.path.c_str(), (long long)off, (unsigned long long)size,
                      (unsigned long long)n);
@@ -338,7 +366,23 @@ void ReadFileOut(CPU& c) {  // (size_t* out, FileHandle, s64 off, void* buf, siz
         c.x[0] = kTargetNotFound;
         return;
     }
-    st<uint64_t>(c.x[0], read_at(*file, int64_t(c.x[2]), c.x[3], c.x[4]));
+    const int64_t off = int64_t(c.x[2]);
+    if (off < 0 || (!c.x[3] && c.x[4])) {
+        if (c.x[0]) st<uint64_t>(c.x[0], 0);
+        log("fs: invalid ReadFileOut(%s, off=%lld, buf=%llx, size=%llu)", file->path.c_str(), (long long)off,
+            (unsigned long long)c.x[3], (unsigned long long)c.x[4]);
+        c.x[0] = kInvalidOffset;
+        return;
+    }
+    bool ok = false;
+    uint64_t n = read_at(*file, off, c.x[3], c.x[4], ok);
+    if (c.x[0]) st<uint64_t>(c.x[0], n);
+    if (!ok) {
+        log("fs: ReadFileOut error on %s at %lld size %llu", file->path.c_str(), (long long)off,
+            (unsigned long long)c.x[4]);
+        c.x[0] = kReadFailed;
+        return;
+    }
     c.x[0] = kOk;
 }
 
@@ -348,7 +392,27 @@ void ReadFile(CPU& c) {  // (FileHandle, s64 off, void* buf, size_t size)
         c.x[0] = kTargetNotFound;
         return;
     }
-    read_at(*file, int64_t(c.x[1]), c.x[2], c.x[3]);
+    const int64_t off = int64_t(c.x[1]);
+    if (off < 0 || (!c.x[2] && c.x[3])) {
+        log("fs: invalid ReadFile(%s, off=%lld, buf=%llx, size=%llu)", file->path.c_str(), (long long)off,
+            (unsigned long long)c.x[2], (unsigned long long)c.x[3]);
+        c.x[0] = kInvalidOffset;
+        return;
+    }
+    bool ok = false;
+    uint64_t n = read_at(*file, off, c.x[2], c.x[3], ok);
+    if (!ok) {
+        log("fs: ReadFile error on %s at %lld size %llu", file->path.c_str(), (long long)off,
+            (unsigned long long)c.x[3]);
+        c.x[0] = kReadFailed;
+        return;
+    }
+    if (n != c.x[3]) {
+        log("fs: short ReadFile(%s, off=%lld, req=%llu, got=%llu)", file->path.c_str(), (long long)off,
+            (unsigned long long)c.x[3], (unsigned long long)n);
+        c.x[0] = kReadFailed;
+        return;
+    }
     c.x[0] = kOk;
 }
 

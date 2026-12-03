@@ -25,3 +25,5 @@ from patch_visual_mods import apply as apply_visual_mods
 apply_visual_mods()
 from patch_resolution import apply as apply_resolution
 apply_resolution()
+from patch_yaz0_guard import apply as apply_yaz0_guard
+apply_yaz0_guard()

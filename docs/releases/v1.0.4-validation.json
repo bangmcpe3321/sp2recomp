@@ -1,0 +1,80 @@
+{
+  "version": "1.0.4",
+  "label": "Hotfix",
+  "native_build": {
+    "version": "1.0.4",
+    "label": "Hotfix",
+    "native_sha256": "eb9f17942d4cece656db2718a73fdecb7d6b3dee9e9140611080a02f2973648f",
+    "objects": 742,
+    "patched_generated_units": 2,
+    "partner_yaz0_fs_included": true,
+    "bundled_runtime_backend_included": true,
+    "baseline_objects_unchanged": true,
+    "game_launched": false
+  },
+  "archive": "D:\\nintendo\\sp2-hotfix-20261204\\release-ready\\sp2recomp-v1.0.4-Windows-x64.zip",
+  "sha256": "42ba1993dc3798fda8dd572c4a85ea9cb74fedf67c706bfc4555c2dfa95f826b",
+  "files": 235,
+  "crc_and_all_file_hashes": "PASS",
+  "runtime_version": "10.0.12",
+  "bundled_runtime_file_hashes": "PASS",
+  "startup_checks": 70,
+  "input_checks": 59,
+  "import_checks": 28,
+  "native_shader_repair": {
+    "runs": [
+      {
+        "mode": "prepare",
+        "exit": 0,
+        "seconds": 14.706
+      },
+      {
+        "mode": "verify-valid",
+        "exit": 0,
+        "seconds": 6.232
+      },
+      {
+        "mode": "repair-invalid-body",
+        "exit": 0,
+        "seconds": 6.435
+      },
+      {
+        "mode": "repair-missing",
+        "exit": 0,
+        "seconds": 6.634
+      },
+      {
+        "mode": "verify-cancel",
+        "exit": 3,
+        "seconds": 0.617
+      }
+    ],
+    "validated_sample_stages": 282,
+    "invalid_body_detected": true,
+    "damaged_entries_preserved_in_quarantine": true,
+    "missing_stage_rebuilt": true,
+    "valid_entries_unchanged": true,
+    "gameplay_started": false,
+    "evidence": "D:\\nintendo\\sp2-hotfix-20261204\\native-repair-df2180e8"
+  },
+  "partner_followup_tests": "PASS: hook and Windows wrapper/FS/canary suites",
+  "game_launched": false,
+  "pushed": false,
+  "published": false,
+  "installed_validation": {
+    "version": "1.0.4",
+    "label": "Hotfix",
+    "installed_folder": "D:\\nintendo\\sp2recomp-v1.0.3-20261204\\release-ready\\sp2recomp-v1.0.3-Windows-x64",
+    "backup": "D:\\nintendo\\sp2-hotfix-20261204\\installed-backup-20261204-062814",
+    "player_data_unchanged": true,
+    "player_data_hashes": {
+      "saves\\save.dat": "C367609B9D645C40045623C87A5D58C3CACE24FA77567912D1B10B19918965DF",
+      "launcher\\settings.xml": "B93E7CAB4DA28D3331B74A2BFCFEC080BE1DEFE8F43751D38668C5F3E052A1CB",
+      "ready.xml": "8643F74D027899A25CEC549A52DFDD3820689D39F312F353F5BFD21199814DAA",
+      "controls.json": "2DEF427F84B22483F84648575F3BFA9C234DCA68E39E65CEBE56446517346C8E"
+    },
+    "game_launched": false,
+    "published": false
+  },
+  "installed_prepared_content_check": "PASS"
+}

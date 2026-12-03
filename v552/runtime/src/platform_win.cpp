@@ -167,8 +167,12 @@ FILE* fopen_utf8(const std::string& path, const char* mode) {
 int64_t ftell64(FILE* f) { return _ftelli64(f); }
 int fseek64(FILE* f, int64_t off, int origin) { return _fseeki64(f, off, origin); }
 uint64_t read_at(FILE* f, int64_t off, void* buf, uint64_t size) {
+    if (!f || off < 0 || (!buf && size)) return 0;
     _lock_file(f);  // seek + read as one step for this FILE
-    _fseeki64_nolock(f, off, SEEK_SET);
+    if (_fseeki64_nolock(f, off, SEEK_SET) != 0) {
+        _unlock_file(f);
+        return 0;
+    }
     uint64_t n = _fread_nolock(buf, 1, size, f);
     _unlock_file(f);
     return n;

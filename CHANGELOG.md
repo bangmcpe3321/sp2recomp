@@ -1,5 +1,17 @@
 # Changes
 
+## 1.0.4 Hotfix — 2026-12-04
+
+- Bundle a private .NET 10 shader runtime so players do not need a separate
+  runtime installation. Verify bundled file hashes during packaging.
+- Snapshot Yaz0 input before wrapper header reads, validate stream bounds before
+  output writes, and capture bounded diagnostics for malformed or unreadable input.
+- Correlate filesystem reads with asset buffers and report invalid/short reads.
+- Keep generated Yaz0 hooks version-checked, preflight both files, and roll back
+  changes on write failure. Portable captures use recompdata/logs.
+- These changes harden the reported crash path and improve diagnostics; the
+  original invalid-stream trigger and live crash resolution remain unconfirmed.
+
 ## 1.0.3 — 2026-12-04
 
 - Track shader compatibility separately from the native executable. Input/window

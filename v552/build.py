@@ -52,6 +52,8 @@ def main():
     apply()
     from patch_resolution import apply as apply_resolution
     apply_resolution()
+    from patch_yaz0_guard import apply as apply_yaz0_guard
+    apply_yaz0_guard()
     sources = sorted(p.relative_to(ROOT) for name in ('main', 'sdk')
                      for p in (ROOT / 'gen' / name).glob('*.cpp'))
     if not sources:

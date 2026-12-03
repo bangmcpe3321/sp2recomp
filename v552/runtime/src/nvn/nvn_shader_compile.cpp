@@ -124,6 +124,13 @@ bool bundle(const fs::path& dir, const std::string& hash, std::string& bytes, st
 
 #ifdef _WIN32
 fs::path dotnet_path() {
+    const auto tools = plat::shader_tools_root();
+    const auto bundled = tools / "runtime" / "dotnet.exe";
+    if (fs::exists(bundled) || fs::exists(tools / "bundled-runtime.json")) {
+        plain(bundled);
+        if (!fs::is_regular_file(bundled)) throw std::runtime_error("bundled shader runtime is incomplete");
+        return bundled;
+    }
     std::array<wchar_t, 32768> program_files{};
     DWORD length = GetEnvironmentVariableW(L"ProgramW6432", program_files.data(), DWORD(program_files.size()));
     if (!length || length >= program_files.size())
