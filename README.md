@@ -5,7 +5,7 @@
 <a href="https://recomplauncher.com/game/sp2recomp"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 
 A native **Splatoon 2** recompilation for Windows x64, using an NVN-on-Vulkan
-renderer. The v1.0.5 development build targets your own **USA game v5.5.2** copy, with
+renderer. The v1.0.5 PC release targets your own **USA game v5.5.2** copy, with
 optional Octo Expansion support.
 
 ## Status
@@ -14,20 +14,22 @@ See [status and known issues](docs/STATUS.md) for verified behavior, performance
 limits and test coverage. This remains an experimental port; a steady 60 FPS
 and crash-free play in every stage are not established.
 
-Version **v1.0.5 is under development and not yet published**. It adds language
-selection and experimental lower-memory settings.
+**v1.0.5** adds a saved game-language selector and experimental lower-memory
+settings. See the [release notes](docs/releases/v1.0.5.md).
 
 ## Play
 
-1. Download the [v1.0.3 Windows x64 release](https://github.com/bangmcpe3321/sp2recomp/releases/tag/v1.0.3) and unzip it.
+1. Download the [v1.0.5 Windows x64 release](https://github.com/bangmcpe3321/sp2recomp/releases/tag/v1.0.5) and unzip it.
 2. In RecompLauncher, use **Developer → Add a build**, select the folder containing
    `recomplauncher.json`, then **Set Up** your own USA v5.5.2 NUP or merged folder.
    Encrypted base XCI/NSP files need the v5.5.2 update and your console's keys;
    optional DLC is selected under **Add-ons**.
 3. Set your bindings under **Game Settings → Controls**, then press **Play**.
 
-The manifests in this source checkout require **RecompLauncher 0.95.0-beta.1 or
-newer**. Release downloads use their included manifest and setup instructions.
+This release requires **RecompLauncher 0.95.0-beta.1 or
+newer**. Choose your language under **Game Settings → General** and the
+optional Low memory preset under **Game Settings → Memory**.
+8 GB gameplay is not yet verified.
 
 Windows 10 x64, a Vulkan 1.3 driver and .NET Framework 4.8 are required.
 The v1.0.5 package bundles its shader compiler’s .NET runtime. Dynamic resolution and ultrawide default **off**. See the

@@ -1,6 +1,6 @@
 # Changes
 
-## 1.0.5 — Unreleased
+## 1.0.5 — 2026-12-05
 
 - Add a saved game-language selection before Play, covering the 11 language
   variants present in the USA v5.5.2 message assets. English (US) remains default.
@@ -12,7 +12,7 @@
 - Adopt per-game Switch key-file inputs and USA base/update title-ID checks
   from PR #11. Validate against RecompLauncher 0.95.0-beta.1.
 - Automated startup checks pass; 8 GB gameplay and all-language gameplay remain
-  unverified. This version has not been published.
+  unverified.
 
 ## 1.0.4 Hotfix — 2026-12-04
 

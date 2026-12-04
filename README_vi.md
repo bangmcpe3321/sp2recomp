@@ -5,7 +5,7 @@
 <a href="https://recomplauncher.com/game/sp2recomp"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 
 Bản **Splatoon 2** được biên dịch lại để chạy trực tiếp trên Windows x64,
-dùng renderer NVN trên Vulkan. Bản phát triển PC **v1.0.5** sử dụng bản game
+dùng renderer NVN trên Vulkan. Bản phát hành PC **v1.0.5** sử dụng bản game
 **USA v5.5.2** của bạn, có hỗ trợ nhập Octo Expansion tùy chọn.
 
 ## Tình trạng
@@ -13,22 +13,24 @@ dùng renderer NVN trên Vulkan. Bản phát triển PC **v1.0.5** sử dụng b
 Xem [tình trạng và các lỗi đã biết](docs/STATUS_vi.md). Port vẫn đang thử nghiệm;
 chưa xác nhận 60 FPS ổn định hoặc không crash trong mọi màn chơi.
 
-Bản **v1.0.5 đang phát triển, chưa phát hành**; bổ sung chọn ngôn ngữ
-và thiết lập giảm bộ nhớ đang thử nghiệm.
+Bản **v1.0.5** bổ sung chọn ngôn ngữ và thiết lập giảm bộ nhớ đang thử nghiệm.
+Xem [ghi chú phát hành](docs/releases/v1.0.5.md).
 
 ## Chơi game
 
-1. Tải và giải nén [bản Windows x64 v1.0.3](https://github.com/bangmcpe3321/sp2recomp/releases/tag/v1.0.3).
+1. Tải và giải nén [bản Windows x64 v1.0.5](https://github.com/bangmcpe3321/sp2recomp/releases/tag/v1.0.5).
 2. Trong RecompLauncher, chọn **Developer → Add a build**, mở thư mục có
    `recomplauncher.json`, rồi chọn **Set Up** với NUP hoặc thư mục game USA v5.5.2.
    XCI/NSP game gốc đã mã hóa cần update v5.5.2 và khóa từ máy Switch của bạn.
    Chọn DLC tùy chọn trong **Add-ons**.
 3. Đổi phím tại **Game Settings → Controls**, sau đó nhấn **Play**.
 
-Manifest trong mã nguồn hiện tại yêu cầu **RecompLauncher 0.95.0-beta.1 trở lên**.
-Với bản phát hành đã tải, hãy dùng manifest và hướng dẫn đi kèm bản đó.
+Bản này yêu cầu **RecompLauncher 0.95.0-beta.1 trở lên**.
+Chọn ngôn ngữ tại **Game Settings → General**, và thiết lập giảm bộ nhớ tại
+**Game Settings → Memory**. Chưa xác nhận chơi ổn định trên máy RAM 8 GB.
 
-Cần Windows 10 x64, driver Vulkan 1.3, .NET Framework 4.8 và runtime .NET 10 x64.
+Cần Windows 10 x64, driver Vulkan 1.3 và .NET Framework 4.8.
+Runtime .NET dùng cho trình biên dịch shader đã được đóng gói sẵn.
 Dynamic resolution và ultrawide mặc định **tắt**. Xem
 [hướng dẫn sử dụng](v552/docs/PORTABLE-WINDOWS.md) để biết điều khiển và giới hạn RAM.
 
