@@ -1,6 +1,6 @@
-# Splatoon 2 Recompiled v1.0.4 Hotfix — Windows x64
+# Splatoon 2 Recompiled v1.0.5 — Windows x64
 
-This PC release v1.0.4 Hotfix requires USA game v5.5.2. It remains experimental. Gameplay still has performance and
+This PC release v1.0.5 requires USA game v5.5.2. It remains experimental. Gameplay still has performance and
 rendering limitations; a steady 60 FPS is not established.
 
 ## Tested PC
@@ -22,20 +22,20 @@ scene; a steady 60 FPS has not been established. Hardware queried on 2026-12-03.
 
 ## RecompLauncher version compatibility
 
-The default manifest supports the published **0.90.0-beta.70** launcher. It uses
-that version's legacy Switch key declarations; beta.70 manages these as shared
-keys, while newer launcher source reads the same declarations as per-game files.
+The manifest requires **RecompLauncher 0.95.0-beta.1 or newer** and asks for
+Switch key files per game. Update older launchers before adding this build.
 Key prompts remain conditional: a NUP or merged folder needs none unless an
 encrypted DLC is selected. No keys are supplied or imported by this change.
 
 In **Add-ons**, select the USA v5.5.2 update when using an encrypted base XCI/NSP.
 Leave that row empty for a NUP or merged folder, which must already include the
-update. Beta.70 cannot conditionally show a non-key input, so this row is optional
-in its UI; the setup program still verifies the resulting game version.
+update. The update row is optional in the UI; the setup program still verifies
+the resulting game version.
 
-This compatibility manifest replaces the newer SDK-only declarations that caused
-"Key inputs must declare a supported shared key type." Reopen the game's page
-after updating the files. The original standalone launcher is unchanged.
+Reopen the game's page after updating the files. Choose **Game Settings → General
+→ Game language** before Play. **Game Settings → Memory** offers the experimental
+Low memory preset and a configurable free-RAM floor. See RECOMPLAUNCHER.md for
+thresholds and testing limits. The original standalone launcher is unchanged.
 
 ## Keyboard and mouse bindings
 

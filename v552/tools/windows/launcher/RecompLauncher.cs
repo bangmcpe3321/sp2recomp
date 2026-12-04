@@ -16,7 +16,7 @@ namespace Sp2Recomp.Launcher {
     public static class RecompLauncher {
         const int SetupVersion=1;
         static readonly string Install=Path.GetDirectoryName(Program.Self);
-        static readonly HashSet<string> Flags=new HashSet<string>(new[]{"game","update","dlc1","dlc2","prod-keys","title-keys","data","hactool","fullscreen","fps-overlay","switch-pro","mouse-gyro","fixed-resolution","ultrawide"});
+        static readonly HashSet<string> Flags=new HashSet<string>(new[]{"game","update","dlc1","dlc2","prod-keys","title-keys","data","hactool","fullscreen","fps-overlay","switch-pro","mouse-gyro","fixed-resolution","ultrawide","language","memory-profile","free-ram-floor"});
         static Dictionary<string,string> Parse(string[] args) {
             var result=new Dictionary<string,string>(StringComparer.Ordinal);
             for(int i=1;i<args.Length;i++) {
@@ -190,18 +190,33 @@ namespace Sp2Recomp.Launcher {
             string value=Get(o,name);if(value==null)return fallback;if(value!="0"&&value!="1")throw new IOException("Use 0 or 1 for --"+name);return value=="1";
         }
         public static ProcessStartInfo StartInfo(Dictionary<string,string> options,string data) {
+            string profile=Get(options,"memory-profile")??"standard";
+            if(profile!="standard"&&profile!="low")throw new IOException("Use standard or low for --memory-profile.");
+            string floor=Get(options,"free-ram-floor")??"auto";
+            if(floor!="auto"&&floor!="0"&&floor!="1"&&floor!="2")throw new IOException("Use auto, 0, 1 or 2 for --free-ram-floor.");
+            if(floor=="auto")floor=profile=="low"?"1":"2";
+            string language=Get(options,"language")??"en-US";
+            if(!new[]{"en-US","fr-CA","es-419","ja","en-GB","fr","de","es","it","nl","ru"}.Contains(language))throw new IOException("Unsupported --language: "+language);
             var settings=new Settings{GameDirectory=Install,Executable="sp2-v552.exe",SwitchPro=Toggle(options,"switch-pro",true),MouseGyro=Toggle(options,"mouse-gyro",false),FpsOverlay=Toggle(options,"fps-overlay",true),FixedResolution=Toggle(options,"fixed-resolution",true),Ultrawide=Toggle(options,"ultrawide",false),Fullscreen=Toggle(options,"fullscreen",Environment.GetEnvironmentVariable("RECOMPLAUNCHER_MODE")=="bigpicture")};
             PortableControls.Apply(data,settings);
             var info=Game.StartInfo(settings);info.WorkingDirectory=Path.Combine(data,"cache");
             info.EnvironmentVariables["RECOMPLAUNCHER_DATA"]=data;
+            info.EnvironmentVariables["NX_LANGUAGE"]=language;
             info.EnvironmentVariables["NX_DATA_ROOT"]=Content(data,State(data));
             info.EnvironmentVariables["NX_SHADER_COMPILER_ROOT"]=Path.Combine(Install,"tools","shader-compiler");
             info.EnvironmentVariables["NX_LOG"]=Path.Combine(data,"logs","game.log");
             info.EnvironmentVariables["NX_MEM_LIMIT_GB"]="10";
+            info.EnvironmentVariables["NX_MIN_FREE_GB"]=floor;
             info.EnvironmentVariables.Remove("NX_DUMP_SHADER_MISSES");
             info.EnvironmentVariables["NX_SYNC_CHUNKS"]="1";
             info.EnvironmentVariables["NX_SUBMIT_CHUNK_DRAWS"]="150";
             foreach(var pair in new Dictionary<string,string>{{"NX_CPU_REPLAY_PROFILE","0"},{"NX_DYNAMIC_UBO","1"},{"NX_SHARE_PIPELINE_LAYOUTS","1"},{"NX_SHADER_INPUT_KEY","1"},{"NX_IMAGE_BACKING","1"},{"NX_IMAGE_RESIDENT_MB","1536"},{"NX_COMPACT_CMD_LISTS","1"},{"NX_KEEP_LISTS_MB","256"},{"NX_SHADER_MODULE_CAP","256"},{"NX_RING_CACHED","1"},{"NX_PIPELINED","0"}})info.EnvironmentVariables[pair.Key]=pair.Value;
+            if(profile=="low") {
+                info.EnvironmentVariables["NX_IMAGE_RESIDENT_MB"]="768";
+                info.EnvironmentVariables["NX_KEEP_LISTS_MB"]="64";
+                info.EnvironmentVariables["NX_SHADER_MODULE_CAP"]="128";
+                info.EnvironmentVariables["NX_SHADER_WORKERS"]="2";
+            }
             info.EnvironmentVariables["SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS"]="0";
             return info;
         }
@@ -224,7 +239,7 @@ namespace Sp2Recomp.Launcher {
                 Directory.CreateDirectory(Path.Combine(data,"logs"));Directory.CreateDirectory(Path.Combine(data,"cache"));Directory.CreateDirectory(Path.Combine(data,"saves"));
                 var info=StartInfo(options,data);
                 launch.Token.ThrowIfCancellationRequested();
-                Development.RequireMemory(Development.AvailableMemory());
+                Development.RequireMemory(Development.AvailableMemory(),Get(options,"memory-profile")??"standard",info.EnvironmentVariables["NX_MIN_FREE_GB"]);
                 using(var gate=new System.Threading.Mutex(false,Game.LockName(data)+".portable")) {
                 bool owns;try{owns=gate.WaitOne(0);}catch(System.Threading.AbandonedMutexException){owns=true;}
                 if(!owns)throw new IOException("The game or Set Up is already running for this data folder.");

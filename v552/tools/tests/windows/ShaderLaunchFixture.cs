@@ -8,6 +8,7 @@ public static class ShaderLaunchFixture {
  public static int Main(string[] args) {
   string data=Environment.GetEnvironmentVariable("RECOMPLAUNCHER_DATA");
   Directory.CreateDirectory(data);
+  File.WriteAllLines(Path.Combine(data,"memory-environment.txt"),new[]{"NX_MIN_FREE_GB","NX_MEM_LIMIT_GB","NX_IMAGE_RESIDENT_MB","NX_KEEP_LISTS_MB","NX_SHADER_MODULE_CAP","NX_SHADER_WORKERS"}.Select(key=>key+"="+Environment.GetEnvironmentVariable(key)));
   bool compile=args.SequenceEqual(new[]{"--compile-shaders-only"});
   File.AppendAllText(Path.Combine(data,"order.log"),compile?"precompile\n":"game\n");
   if(compile) {

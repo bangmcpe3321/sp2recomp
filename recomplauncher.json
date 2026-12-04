@@ -29,7 +29,13 @@
             "title"
           ]
         }
-      ]
+      ],
+      "check": {
+        "ids": [
+          "01003BC0000A0000",
+          "01003BC0000A0800"
+        ]
+      }
     },
     {
       "id": "update",
@@ -89,13 +95,27 @@
       "id": "prod",
       "label": "Your Switch's prod.keys",
       "role": "key",
-      "shared": "switch.prod-keys"
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "keys"
+          ]
+        }
+      ]
     },
     {
       "id": "title",
       "label": "Your Switch's title.keys",
       "role": "key",
-      "shared": "switch.title-keys"
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "keys"
+          ]
+        }
+      ]
     }
   ],
   "start": {
@@ -190,9 +210,138 @@
   },
   "exit_codes": {
     "1": "Setup or startup failed. Check the log for the missing file or unsupported build.",
-    "3": "The RAM guard stopped the game: private memory exceeded 10 GiB, or less than 2 GiB of system RAM was free."
+    "3": "The RAM guard stopped the game: private memory exceeded 10 GiB, or free system RAM fell below the selected floor."
   },
   "settings": [
+    {
+      "id": "memory-profile",
+      "label": "Memory preset",
+      "group": "Memory",
+      "in": "args",
+      "help": "Low memory reduces renderer caches and uses two shader workers. Experimental for 8 GB systems; may increase disk access and stutter.",
+      "choices": [
+        {
+          "label": "Standard",
+          "args": [
+            "--memory-profile=standard"
+          ]
+        },
+        {
+          "label": "Low memory (8 GB testing)",
+          "args": [
+            "--memory-profile=low"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "free-ram-floor",
+      "label": "Minimum free system RAM",
+      "group": "Memory",
+      "in": "args",
+      "help": "Auto: Standard 2 GiB, Low memory 1 GiB. Off also skips the startup free-RAM check; paging or allocation failure may occur. The 10 GiB private-memory guard stays enabled.",
+      "choices": [
+        {
+          "label": "Auto",
+          "args": [
+            "--free-ram-floor=auto"
+          ]
+        },
+        {
+          "label": "2 GiB",
+          "args": [
+            "--free-ram-floor=2"
+          ]
+        },
+        {
+          "label": "1 GiB",
+          "args": [
+            "--free-ram-floor=1"
+          ]
+        },
+        {
+          "label": "Off (advanced)",
+          "args": [
+            "--free-ram-floor=0"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "language",
+      "label": "Game language",
+      "group": "General",
+      "in": "args",
+      "help": "Choose before Play. Changes apply on the next launch. English (US) is the default.",
+      "choices": [
+        {
+          "label": "English (US)",
+          "args": [
+            "--language=en-US"
+          ]
+        },
+        {
+          "label": "Français (Canada)",
+          "args": [
+            "--language=fr-CA"
+          ]
+        },
+        {
+          "label": "Español (Latinoamérica)",
+          "args": [
+            "--language=es-419"
+          ]
+        },
+        {
+          "label": "日本語",
+          "args": [
+            "--language=ja"
+          ]
+        },
+        {
+          "label": "English (UK)",
+          "args": [
+            "--language=en-GB"
+          ]
+        },
+        {
+          "label": "Français",
+          "args": [
+            "--language=fr"
+          ]
+        },
+        {
+          "label": "Deutsch",
+          "args": [
+            "--language=de"
+          ]
+        },
+        {
+          "label": "Español (España)",
+          "args": [
+            "--language=es"
+          ]
+        },
+        {
+          "label": "Italiano",
+          "args": [
+            "--language=it"
+          ]
+        },
+        {
+          "label": "Nederlands",
+          "args": [
+            "--language=nl"
+          ]
+        },
+        {
+          "label": "Русский",
+          "args": [
+            "--language=ru"
+          ]
+        }
+      ]
+    },
     {
       "id": "fullscreen",
       "label": "Window mode",
@@ -350,19 +499,19 @@
             "key": "DOWN"
           },
           {
-            "label": "Confirm / interact · A",
+            "label": "Confirm / interact Â· A",
             "key": "A"
           },
           {
-            "label": "Jump / back · B",
+            "label": "Jump / back Â· B",
             "key": "B"
           },
           {
-            "label": "Game menu · X",
+            "label": "Game menu Â· X",
             "key": "X"
           },
           {
-            "label": "Reset camera · Y",
+            "label": "Reset camera Â· Y",
             "key": "Y"
           },
           {
@@ -370,15 +519,15 @@
             "key": "L"
           },
           {
-            "label": "Sub weapon · R",
+            "label": "Sub weapon Â· R",
             "key": "R"
           },
           {
-            "label": "Squid / swim · ZL",
+            "label": "Squid / swim Â· ZL",
             "key": "ZL"
           },
           {
-            "label": "Shoot · ZR",
+            "label": "Shoot Â· ZR",
             "key": "ZR"
           },
           {
@@ -386,7 +535,7 @@
             "key": "PLUS"
           },
           {
-            "label": "Minus (−)",
+            "label": "Minus (âˆ’)",
             "key": "MINUS"
           },
           {

@@ -4,6 +4,7 @@
 #include <deque>
 
 #include "ipc.h"
+#include <nx/language.h>
 
 namespace nx {
 
@@ -116,9 +117,7 @@ std::shared_ptr<Service> application_functions() {
         };
         s.cmds[20] = [](IpcCtx& c) { c.push<uint64_t>(0); return 0u; };  // EnsureSaveData
         s.cmds[21] = [](IpcCtx& c) {                                      // GetDesiredLanguage
-            uint64_t code = 0;
-            std::memcpy(&code, "en-US", 5);
-            c.push<uint64_t>(code);
+            c.push<uint64_t>(system_language_code());
             return 0u;
         };
         s.cmds[40] = [](IpcCtx& c) { c.push<uint8_t>(0); return 0u; };  // NotifyRunning

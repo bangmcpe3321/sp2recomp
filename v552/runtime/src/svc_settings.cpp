@@ -4,6 +4,7 @@
 #include "ipc.h"
 
 #include <nx/runtime.h>
+#include <nx/language.h>
 
 namespace nx {
 
@@ -38,12 +39,11 @@ constexpr uint64_t kLanguageCodes[] = {
 };
 
 constexpr uint32_t kLanguageCount = uint32_t(sizeof(kLanguageCodes) / sizeof(kLanguageCodes[0]));
-constexpr uint32_t kSystemLanguage = 1;  // American English (-US console, like the other region defaults)
 constexpr uint32_t kRegion = 1;          // Americas
 
 void settings(Service& s) {
     s.cmds[0] = [](IpcCtx& c) {  // GetLanguageCode -> LanguageCode
-        c.push<uint64_t>(kLanguageCodes[kSystemLanguage]);
+        c.push<uint64_t>(system_language_code());
         return 0u;
     };
     s.cmds[1] = [](IpcCtx& c) {  // GetAvailableLanguageCodes(Out<int> count, OutArray<LanguageCode> codes)

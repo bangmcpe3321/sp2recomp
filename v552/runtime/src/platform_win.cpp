@@ -295,10 +295,12 @@ static void fps_overlay_position() {
 }
 
 double memory_limit_gb(const char* env); // memguard_win.cpp: same limit parsing as the safety guard
+double memory_free_floor_gb(const char* env);
 static void fps_overlay_memory() {
     // The existing window timer refreshes at4Hz, independent of Vulkan presents.
     // Query only aggregate counters on this UI thread, never scan address space.
     static const double limit = memory_limit_gb(std::getenv("NX_MEM_LIMIT_GB"));
+    static const double floor = memory_free_floor_gb(std::getenv("NX_MIN_FREE_GB"));
     PROCESS_MEMORY_COUNTERS_EX memory{};
     memory.cb = sizeof memory;
     MEMORYSTATUSEX system{sizeof system};
@@ -309,7 +311,7 @@ static void fps_overlay_memory() {
         std::swprintf(free, std::size(free), L"%.2f", double(system.ullAvailPhys) / double(1ull << 30));
     const size_t used = std::wcslen(g_fps_text);
     std::swprintf(g_fps_text + used, std::size(g_fps_text) - used,
-        L"\nRAM private: %ls / %.1f GiB\nSystem free: %ls GiB | floor 2.0", usage, limit, free);
+        L"\nRAM private: %ls / %.1f GiB\nSystem free: %ls GiB | floor %.1f", usage, limit, free, floor);
 }
 
 static void fps_overlay_tick() {

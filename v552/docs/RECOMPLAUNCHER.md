@@ -1,8 +1,10 @@
-# RecompLauncher integration — PC v1.0.4 Hotfix
+# RecompLauncher integration — PC v1.0.5
 
 This package targets **Windows x64 and USA game v5.5.2**. Its manifest follows
 the upstream [integration guide](https://github.com/elripalda/RecompLauncher/blob/main/docs/ADD-SUPPORT.md)
-and preserves compatibility with published RecompLauncher **0.90.0-beta.70**.
+and requires **RecompLauncher 0.95.0-beta.1 or newer** for this manifest.
+This is the SDK version validated here; compatibility with earlier versions is
+not claimed. Published packages retain the manifest shipped with that package.
 
 ## Entry points and files
 
@@ -28,17 +30,24 @@ personalized tickets or content without a usable bundled ticket. Two optional
 NSP inputs cover Octo Expansion and bonus Octo gear. Setup checks the resulting
 module build/hash.
 
-Beta.70 predates per-game key-file declarations and arbitrary input dependencies.
-Its compatibility manifest therefore uses `switch.prod-keys` / `switch.title-keys`
-without `formats` on those key rows, and makes the update row optional in the UI.
-Select that update for encrypted base input; leave it empty for NUP/folder input.
-The newer SDK reads these legacy key rows as per-game files. Beta.70 itself keeps
-shared key copies. Its schema requires a `title.keys` selection for encrypted
-input even when no matching entry is needed because the archive has a common
-ticket. Keep that file selected on beta.70. No keys are supplied or downloaded
-by this project; bundled tickets are read only from the player's selected files.
+The manifest declares `prod.keys` and `title.keys` as per-game key-file inputs.
+Only encrypted XCI/NSP formats require them; NUP and extracted-folder input remain
+keyless. Select the update for encrypted base input; leave it empty for NUP/folder
+input. The game input checks USA base ID `01003BC0000A0000` and update ID
+`01003BC0000A0800`; setup still verifies the resulting v5.5.2 module build/hash.
+An unreadable title ID is not proof of a matching game.
+
+Beta.70 predates these declarations. Update RecompLauncher before using this
+manifest. No keys are supplied or downloaded by this project; bundled tickets
+are read only from the player's selected files.
 
 ## Settings and input bindings
+
+Choose **Game Settings → General → Game language** before pressing Play. The
+selection is saved by RecompLauncher and applies on the next launch; English (US)
+is the default. Available choices match the USA dump's message assets: English
+(US/UK), French (France/Canada), Spanish (Spain/Latin America), Japanese, German,
+Italian, Dutch and Russian. This does not add translations or change save data.
 
 The game page exposes window mode, dynamic resolution, ultrawide, FPS/RAM overlay,
 Switch Pro input, mouse aiming and twenty keyboard/mouse actions. Native binding
@@ -60,8 +69,23 @@ rebuild missing module images without the original archive. Invalid new input
 preserves the last valid setup receipt. Setup/game access uses a per-data lock.
 
 Dynamic resolution and ultrawide default off. The launch path retains a 10 GiB
-private-memory guard and 2 GiB minimum free-system-memory floor. It does not add
+private-memory guard. Standard defaults to a 2 GiB free-system-memory floor;
+Low memory defaults to 1 GiB. It does not add
 a timed shutdown or automatic game input.
+
+Under **Game Settings → Memory**, Low memory targets 8 GB testing by lowering
+the image residency target from 1536 to 768 MiB, retained command-list budget
+from 256 to 64 MiB, and shader-module cache cap from 256 to 128, with two shader
+preparation workers. These are cache targets, not a total process-memory cap.
+More cache eviction can increase disk access and stutter, especially on an HDD.
+The startup free-RAM requirement is 2 GiB in Low memory and 5 GiB in Standard.
+
+**Minimum free system RAM** offers Auto, 2 GiB, 1 GiB and Off. Off disables the
+startup free-RAM requirement and the runtime free-RAM floor, while retaining the
+10 GiB private-commit guard. The overlay shows the selected floor (0.0 for Off).
+Low-memory options do not invalidate shader preparation. Windows guard boundary
+and parser checks, startup threshold checks and 85 synthetic startup checks pass;
+8 GB gameplay and performance have not been validated.
 
 ## Shader preparation before Play
 
@@ -79,6 +103,13 @@ same portable settings, without starting gameplay. Preparation has its own
 
 ## Validation and limits
 
+The per-game key manifest passes the RecompLauncher 0.95.0-beta.1 SDK schema.
+Both manifest copies match. Configuration checks cover keyless NUP/folder input,
+encrypted base/update/DLC key dependencies, USA IDs and CLI key forwarding.
+Twenty-two upstream Easy Setup UI regression checks and twenty-eight installed
+helper ticket/import checks pass. These are automated checks; interactive Easy
+Setup with this manifest and a full encrypted import have not been rerun.
+
 Fifty-nine portable input checks cover migration, changed/cleared bindings,
 separate data roots, invalid configuration and a real environment-capture child.
 Twenty-eight ticket/import checks cover ticket layouts and malformed input,
@@ -89,8 +120,9 @@ Thirty-four subprocess checks exercise the actual portable CLI with a synthetic
 native child, proving precompile-before-game ordering, cache reuse/invalidation,
 manual preparation, cancellation/fatal errors and partial-result retry.
 Synthetic NUP setup, retained rebuild and invalid-input recovery are checked on
-the packaged executable. Both the beta.70 and current official schemas are used.
-The installed app accepted the setup manifest and displayed the binding editor;
+the packaged executable. The current manifest is checked against the SDK schema
+from RecompLauncher 0.95.0-beta.1. Earlier installed-app checks accepted the legacy
+setup manifest and displayed the binding editor;
 interactive rebinding was not counted as a completed UI test.
 
 Full encrypted import was not rerun during v1.0 release preparation. The

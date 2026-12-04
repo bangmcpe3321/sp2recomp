@@ -1,5 +1,19 @@
 # Changes
 
+## 1.0.5 — Unreleased
+
+- Add a saved game-language selection before Play, covering the 11 language
+  variants present in the USA v5.5.2 message assets. English (US) remains default.
+- Add an experimental Low memory preset with smaller renderer caches and two
+  shader workers. Lower its startup free-RAM requirement to 2 GiB.
+- Make the free-system-RAM floor selectable: Auto, 2 GiB, 1 GiB or Off. Off skips
+  startup/runtime free-RAM checks; the 10 GiB private-memory guard remains.
+- Keep prepared shaders when changing language or memory options.
+- Adopt per-game Switch key-file inputs and USA base/update title-ID checks
+  from PR #11. Validate against RecompLauncher 0.95.0-beta.1.
+- Automated startup checks pass; 8 GB gameplay and all-language gameplay remain
+  unverified. This version has not been published.
+
 ## 1.0.4 Hotfix — 2026-12-04
 
 - Bundle a private .NET 10 shader runtime so players do not need a separate

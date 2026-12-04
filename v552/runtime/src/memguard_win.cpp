@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cmath>
 #include <thread>
 
 #ifndef NX_MEMGUARD_STANDALONE
@@ -35,8 +36,19 @@ double memory_limit_gb(const char* env) {
     return gb > 0 ? gb : 8.0;
 }
 
+double memory_free_floor_gb(const char* env) {
+    if (!env || !*env) return 2.0;
+    char* end = nullptr;
+    const double gb = std::strtod(env, &end);
+    return end && !*end && std::isfinite(gb) && gb >= 0 && gb <= 8 ? gb : 2.0;
+}
+
+bool memory_guard_should_stop(uint64_t footprint, uint64_t limit, uint64_t available, uint64_t floor) {
+    return footprint > limit || (floor && available < floor);
+}
+
 bool memory_guard_should_stop(uint64_t footprint, uint64_t limit, uint64_t available) {
-    return footprint > limit || available < (2ull << 30);
+    return memory_guard_should_stop(footprint, limit, available, 2ull << 30);
 }
 
 #ifndef NX_MEMGUARD_STANDALONE
@@ -56,8 +68,10 @@ static uint64_t committed_in(uint64_t start, uint64_t size) {
 void start_memory_guard() {
     const double gb = memory_limit_gb(std::getenv("NX_MEM_LIMIT_GB"));
     const uint64_t limit = uint64_t(gb * double(1ull << 30));
-    log("memory: guard on, limit %.1f GB (NX_MEM_LIMIT_GB), minimum 2 GB free system RAM", gb);
-    std::thread([limit, gb] {
+    const double floor_gb = memory_free_floor_gb(std::getenv("NX_MIN_FREE_GB"));
+    const uint64_t floor = uint64_t(floor_gb * double(1ull << 30));
+    log("memory: guard on, limit %.1f GB (NX_MEM_LIMIT_GB), minimum %.1f GB free system RAM", gb, floor_gb);
+    std::thread([limit, gb, floor, floor_gb] {
         plat::set_thread_name("memguard");
         uint64_t ticks = 0, peak = 0;
         for (;;) {
@@ -74,7 +88,7 @@ void start_memory_guard() {
                 log("memory: %.2f GB (peak %.2f GB, limit %.1f GB) [guest heap %.2f GB committed]",
                     double(f) / double(1ull << 30), double(peak) / double(1ull << 30), gb,
                     double(committed_in(kHeapBase, kHeapMax)) / double(1ull << 30));
-            if (memory_guard_should_stop(f, limit, ms.ullAvailPhys)) {
+            if (memory_guard_should_stop(f, limit, ms.ullAvailPhys, floor)) {
                 PROCESS_MEMORY_COUNTERS_EX pmc{};
                 pmc.cb = sizeof pmc;
                 if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc))
@@ -86,8 +100,8 @@ void start_memory_guard() {
                     std::snprintf(msg, sizeof msg, "memory: %.2f GB is over the %.1f GB limit (NX_MEM_LIMIT_GB): stopping",
                                   double(f) / double(1ull << 30), gb);
                 else
-                    std::snprintf(msg, sizeof msg, "memory: %.2f GB free system RAM is below the 2 GB safety floor: stopping",
-                                  double(ms.ullAvailPhys) / double(1ull << 30));
+                    std::snprintf(msg, sizeof msg, "memory: %.2f GB free system RAM is below the %.1f GB safety floor: stopping",
+                                  double(ms.ullAvailPhys) / double(1ull << 30), floor_gb);
                 log("%s", msg);
                 std::fprintf(stderr, "%s\n", msg);
                 std::fflush(nullptr);

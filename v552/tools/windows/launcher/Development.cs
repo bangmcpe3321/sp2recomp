@@ -33,6 +33,13 @@ namespace Sp2Recomp.Launcher {
         public static void RequireMemory(ulong available) {
             if (available < (5UL << 30)) throw new InvalidOperationException("Need at least 5 GB free RAM. Close other applications and try again.");
         }
+        public static void RequireMemory(ulong available,string profile,string floor) {
+            // Off disables only the free-physical-RAM check, not the private commit guard.
+            if(floor=="0")return;
+            ulong required=profile=="low"?2UL:5UL;
+            if(floor=="2")required=Math.Max(required,2UL);
+            if(available<(required<<30))throw new InvalidOperationException("Need at least "+required+" GiB free RAM for the "+profile+" memory preset. Close other applications or adjust Game Settings > Memory.");
+        }
         public static void Plain(string path) {
             if (string.IsNullOrWhiteSpace(path) || path.Split('\\','/').Contains("..")) throw new IOException("Parent traversal is not allowed.");
             string full = Path.GetFullPath(path);

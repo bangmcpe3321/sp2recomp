@@ -55,11 +55,11 @@ def data_for(name):
     return data, content
 
 
-def run(data, mode="--play", prep_exit=0, expected=0):
+def run(data, mode="--play", prep_exit=0, expected=0, options=()):
     env = os.environ.copy()
     env["SP2_LAUNCH_PROGRESS"] = "0"
     env["SP2_FIXTURE_PREP_EXIT"] = str(prep_exit)
-    p = subprocess.run([str(helper), mode, "--data=" + str(data)], env=env,
+    p = subprocess.run([str(helper), mode, "--data=" + str(data), *options], env=env,
                        capture_output=True, text=True, encoding="utf-8", timeout=30)
     check(p.returncode == expected, f"{mode}: {p.returncode}: {p.stdout} {p.stderr}")
     return p.stdout + p.stderr
@@ -189,6 +189,20 @@ check(order(data) == ["precompile", "game", "precompile", "game"], "Partial resu
 data, _ = data_for("integration")
 run(data, "--integration-check")
 check(order(data) == [], "Read-only integration check launched a child")
+data, _ = data_for("memory-options")
+run(data)
+before = order(data)
+run(data, options=("--memory-profile=low",))
+check(order(data) == before + ["game"], "Memory preset invalidated prepared shaders")
+values = dict(line.split("=", 1) for line in (data / "memory-environment.txt").read_text().splitlines())
+for key, value in {"NX_MIN_FREE_GB":"1", "NX_MEM_LIMIT_GB":"10", "NX_IMAGE_RESIDENT_MB":"768", "NX_KEEP_LISTS_MB":"64", "NX_SHADER_MODULE_CAP":"128", "NX_SHADER_WORKERS":"2"}.items():
+    check(values[key] == value, "Low memory setting not forwarded: " + key)
+run(data, options=("--memory-profile=low", "--free-ram-floor=0"))
+check("NX_MIN_FREE_GB=0" in (data / "memory-environment.txt").read_text(), "Off floor not forwarded")
+run(data, options=("--memory-profile=low", "--free-ram-floor=2"))
+check("NX_MIN_FREE_GB=2" in (data / "memory-environment.txt").read_text(), "Explicit floor ignored")
+run(data, options=("--memory-profile=invalid",), expected=1)
+run(data, options=("--free-ram-floor=-1",), expected=1)
 report = {"checks": checks, "result": "PASS", "gameplay_started": False, "evidence": str(root)}
 (root / "results.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
 print(json.dumps(report, indent=2))

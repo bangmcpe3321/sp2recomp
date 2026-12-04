@@ -5,7 +5,7 @@
 <a href="https://recomplauncher.com/game/sp2recomp"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 
 A native **Splatoon 2** recompilation for Windows x64, using an NVN-on-Vulkan
-renderer. The v1.0.3 PC release targets your own **USA game v5.5.2** copy, with
+renderer. The v1.0.5 development build targets your own **USA game v5.5.2** copy, with
 optional Octo Expansion support.
 
 ## Status
@@ -13,6 +13,9 @@ optional Octo Expansion support.
 See [status and known issues](docs/STATUS.md) for verified behavior, performance
 limits and test coverage. This remains an experimental port; a steady 60 FPS
 and crash-free play in every stage are not established.
+
+Version **v1.0.5 is under development and not yet published**. It adds language
+selection and experimental lower-memory settings.
 
 ## Play
 
@@ -23,8 +26,11 @@ and crash-free play in every stage are not established.
    optional DLC is selected under **Add-ons**.
 3. Set your bindings under **Game Settings → Controls**, then press **Play**.
 
-Windows 10 x64, a Vulkan 1.3 driver, .NET Framework 4.8 and the x64 .NET 10 runtime
-are required. Dynamic resolution and ultrawide default **off**. See the
+The manifests in this source checkout require **RecompLauncher 0.95.0-beta.1 or
+newer**. Release downloads use their included manifest and setup instructions.
+
+Windows 10 x64, a Vulkan 1.3 driver and .NET Framework 4.8 are required.
+The v1.0.5 package bundles its shader compiler’s .NET runtime. Dynamic resolution and ultrawide default **off**. See the
 [player guide](v552/docs/PORTABLE-WINDOWS.md) for controls, setup and memory limits.
 
 ## Layout
