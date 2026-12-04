@@ -18,6 +18,7 @@
   "runtime/include/nx/module.h": "f5915b902e430d9a3a445aa2a2c275c7a65a5683c71d7ab5f12d94fa8f1a5c6b",
   "runtime/include/nx/runtime.h": "eb4e4884426ea1f5263edd19e21b48f9aafbc78f5bd738594fe18c588cce3f72",
   "runtime/include/nx/tutorial_skip.h": "324fe826178d53d2fb6953c4605e256c75628d1e0f982bd32e9a17430a42a061",
+  "runtime/include/nx/yaz0_guard.h": "f28fffe85c2d67aefc3b3f6d29fc58f615c0de0970c2f43aa641a3ba1d3e2269",
   "runtime/include/renderdoc_app.h": "b7005e7dc34c3635046868bbd76d81b9b055aede0f56daa0bd39fedee0639ffb",
   "runtime/shaders/present.frag": "70a920146ef3b40e0b7e97308363bdbe3ee042d842028ea4e8d346eda84559aa",
   "runtime/shaders/present.vert": "73e747d55427b9fdc7b6ea3b6957ea70c7c084e7dabc06a1aaa88823af31d997",
@@ -28,7 +29,7 @@
   "runtime/src/game_sp2.cpp": "39e2c382f369b5a71cd8f61a8781720d1f3eb4b16ed79dd3d0b0972cf6f96b8e",
   "runtime/src/hle_audio.cpp": "ca34af97cab235c709c1bea4cece3e9579311d7381d7c4cfb7a04f3158fea1d4",
   "runtime/src/hle_friends.cpp": "f474b9869f9c1b9f308a94b2aa2e743e78e6ac53a5cd3ffab773b2475492a5fc",
-  "runtime/src/hle_fs.cpp": "3db8d8c5c6af7ea0fade128e89c18356c12e4403d079bf6feb5c11a598e6ad1f",
+  "runtime/src/hle_fs.cpp": "52a8d63ea571b6c4bc5b3d8512eddae252a4a13fbd750438c9b4e508e332f453",
   "runtime/src/hle_hid.cpp": "971380681fb4ea6e027fcfffad95b2dec8df9bd4ad40294896af92284c29f46e",
   "runtime/src/hle_net.cpp": "556ce7851093960c8ee00a5d171b712d391e42d69d6b55585afffb65384fc23f",
   "runtime/src/hle_os.cpp": "f3983b7e7b1200fea62ac88c2348dd0b3679af9d54d2e4dd1339f6263485d4b8",
@@ -120,7 +121,7 @@
   "runtime/src/nvn/nvn_shader_assets.cpp": "fdd02b01b5134d3607b40df055fbb07e0a1cb0d72aa6e01c36caab371dac820a",
   "runtime/src/nvn/nvn_shader_assets.h": "d69b7033fc868d8b89eba99fa6b656a56b0d77b5942eb269af5d5e4f4c90acac",
   "runtime/src/nvn/nvn_shader_compile.command.json": "31457defd4c595c9163cbf84da488715b1be8bdba392bde5f20dca025da613a4",
-  "runtime/src/nvn/nvn_shader_compile.cpp": "2fb3872915cdfbfa145085c0cb8359095b53a0316d472d5c022d15990d20a3ac",
+  "runtime/src/nvn/nvn_shader_compile.cpp": "b8c046a09e172ccb887443a48d55efd42ff0eade0f988a51e1fc0720b75037ba",
   "runtime/src/nvn/nvn_shader_compile.h": "7a5a572c0dd60313cc7a8afca38b95f2a3fa592590f5ece1d2f8b3eb97a0754e",
   "runtime/src/nvn/nvn_shader_input_key.h": "266490f9da4bf363d8405d1c19aa046c2605da2578d68bff5995de77e6339c79",
   "runtime/src/nvn/nvn_shader_progress.h": "375818865cb64169ec0d0aa73f2900f25549258fce30bc308ee0aa7a5027a7df",
@@ -158,7 +159,7 @@
   "runtime/src/platform_android_input.cpp": "4f7da534cc0c792802a34e74d1dfb578ebc00471bb5845b0b19a58d1b49fd28d",
   "runtime/src/platform_linux.cpp": "069938d8000b0daf07417e1b50e8bf49a2b3d1ff86061f18975833814ad304df",
   "runtime/src/platform_mac.cpp": "1e3f476ce02c16d7cc986dc877ad4723d7256c656f7ca91c5c0f523f6f1f80ba",
-  "runtime/src/platform_win.cpp": "1c6b4708b2746c5f5194733e4fee4469c0ed990ae71d17f876c16936e4c4e995",
+  "runtime/src/platform_win.cpp": "bc1fb74af5e1a4e1687044aeaf620bdc76f0de884ce6fdd92aea653bc7753812",
   "runtime/src/platform_win_crt.cpp": "3f1b85b176f3116e6a8fd25f281da9d0105ec7ed7915e0cbd50de36b6c59547c",
   "runtime/src/profile_win.cpp": "746f4857d91748ab5e6c840b38a917002221d01e7fa622d1dffb415bbf66b0a0",
   "runtime/src/recomp_paths.h": "f171ff1169eadcc79bd3f1f838890341c9f9fd84dc122603b2f923477e3346bb",
@@ -189,5 +190,6 @@
   "runtime/src/vk_present.cpp": "9b4fd2e9223bc1932e25356bbab220c67be0901f1575e6c56195fe28350c4f8a",
   "runtime/src/vk_present.h": "6161eff99c2aec05caa25716e90a9d7c72d9e289a7ff9a1a9c69fceecb2cd015",
   "runtime/src/vk_swapchain.cpp": "70c11fe81ed0e9ee4cf5714f106f8bb01a11de86681774d522051fc522b5d1d6",
-  "runtime/src/write_watch.cpp": "3b70a0eaa8f6b2c5924b8a87a1261f723536d81a3637177c0a3f1f8a133c2290"
+  "runtime/src/write_watch.cpp": "3b70a0eaa8f6b2c5924b8a87a1261f723536d81a3637177c0a3f1f8a133c2290",
+  "runtime/src/yaz0_guard.cpp": "fa81dd2f18a2285e825f0aaaef6e0ed7b156b35bdc711495087e89a8859fe916"
 }

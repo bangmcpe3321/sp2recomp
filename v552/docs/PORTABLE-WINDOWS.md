@@ -1,6 +1,6 @@
-# Splatoon 2 Recompiled v1.0.3 — Windows x64
+# Splatoon 2 Recompiled v1.0.4 Hotfix — Windows x64
 
-This PC release v1.0.3 requires USA game v5.5.2. It remains experimental. Gameplay still has performance and
+This PC release v1.0.4 Hotfix requires USA game v5.5.2. It remains experimental. Gameplay still has performance and
 rendering limitations; a steady 60 FPS is not established.
 
 ## Tested PC
@@ -74,7 +74,8 @@ report an error instead of silently resetting the player's file.
 4. Press **Set Up**, then **Play**. Optional DLC included in a NUP is imported too.
 
 Requires Windows 10 or newer, a Vulkan 1.3 capable driver, .NET Framework 4.8,
-and the x64 .NET 10 runtime for shader translation. Install those prerequisites
+and the supplied shader compiler bundle. Its private .NET 10 runtime is included;
+players do not need a separate .NET 10 installation. Install the OS prerequisites
 yourself; the game does not download or install them. Leave at least 5 GiB of RAM
 free before starting. The existing guard stops the game above 10 GiB private
 commit or below 2 GiB free system RAM.

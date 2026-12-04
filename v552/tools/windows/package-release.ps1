@@ -48,6 +48,21 @@ try {
     foreach($file in @('Gommon.dll','Humanizer.dll','Microsoft.IO.RecyclableMemoryStream.dll','MsgPack.dll','Ryujinx.Common.dll','Ryujinx.Graphics.Shader.dll','Spv.Generator.dll','System.CodeDom.dll','spirv_harness.dll','spirv_harness.deps.json','spirv_harness.runtimeconfig.json','spirv-val.exe')) {
         Copy-Item -LiteralPath (Join-Path $ShaderCompilerDirectory $file) -Destination $shader
     }
+    $runtimeManifest=Join-Path $ShaderCompilerDirectory 'bundled-runtime.json'
+    if(!(Test-Path -LiteralPath $runtimeManifest)){throw 'Bundle the shader runtime with bundle-shader-runtime.ps1 before packaging.'}
+    $runtime=Get-Content -LiteralPath $runtimeManifest -Raw | ConvertFrom-Json
+    if($runtime.version -ne 1 -or $runtime.rid -ne 'win-x64' -or $runtime.requires_installed_dotnet -ne $false){throw 'Unsupported shader runtime manifest.'}
+    foreach($record in $runtime.files) {
+        if($record.path -notmatch '^runtime/[A-Za-z0-9._/-]+$' -or $record.path.Split('/') -contains '..'){throw 'Invalid runtime path.'}
+        $from=Join-Path $ShaderCompilerDirectory $record.path
+        if((Get-Item -LiteralPath $from).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Linked runtime file.'}
+        if((Get-FileHash -LiteralPath $from -Algorithm SHA256).Hash -ne $record.sha256){throw 'Shader runtime hash mismatch.'}
+        $dest=Join-Path $shader $record.path
+        New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null
+        Copy-Item -LiteralPath $from -Destination $dest
+    }
+    if(!(Test-Path -LiteralPath (Join-Path $shader 'runtime/dotnet.exe'))){throw 'Bundled host missing.'}
+    Copy-Item -LiteralPath $runtimeManifest -Destination $shader
     $manifest=Get-Content -LiteralPath (Join-Path $folder 'recomplauncher.json') -Raw | ConvertFrom-Json
     foreach($program in @($manifest.start.program)+@($manifest.prepare.program)) {if(!(Test-Path -LiteralPath (Join-Path $folder $program))){throw "Manifest entry point missing: $program"}}
     $forbidden=Get-ChildItem -LiteralPath $folder -Recurse -Force | Where-Object { $_.Name -match '^(recompdata|private|prod\.keys|title\.keys|save\.dat)$' -or $_.Extension -in @('.nsp','.xci','.nca','.nup') }

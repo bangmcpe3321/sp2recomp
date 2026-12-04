@@ -4,6 +4,6 @@
   "compiler_baseline_commit": "9fde8992fb1c65de1a8cdf1ed5e895c3801c0adc",
   "snapshot_date": "2026-12-04",
   "license": "LICENSE-Wonder-MIT",
-  "release_game_sha256": "477503c7fc5309fbe88adaf36f2372f1625f3be953ae8578ef862b57f42c783d",
-  "notes": "Handwritten runtime/compiler snapshot with local fixes. v1.0.3 links rebuilt nvn_shader_compile, nvn_shader_warmup, nvn_shader_warmup_ui and platform_win objects with 737 unchanged development objects; no full game regeneration."
+  "release_game_sha256": "eb9f17942d4cece656db2718a73fdecb7d6b3dee9e9140611080a02f2973648f",
+  "notes": "v1.0.4 Hotfix integrated build: two version-checked generated Yaz0 hook units, FS/Windows changes, new Yaz0 guard and private shader runtime backend; 742 linked objects; no full game regeneration."
 }

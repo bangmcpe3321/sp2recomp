@@ -34,7 +34,7 @@ int main(int argc,char** argv) {
         SetEnvironmentVariableA("NX_SHADER_COMPILER_ROOT",nullptr);
         const auto source=fs::u8path(argv[2]),tools=fs::u8path(argv[3]);
         fs::create_directory(fixture/"shader-compiler");
-        for(const auto& e:fs::directory_iterator(tools))assert(e.is_regular_file()&&fs::copy_file(e.path(),fixture/"shader-compiler"/e.path().filename()));
+        for(const auto& e:fs::directory_iterator(tools))fs::copy(e.path(),fixture/"shader-compiler"/e.path().filename(),fs::copy_options::recursive);
         const unsigned workers=std::stoul(argv[4]),batch=std::stoul(argv[5]),count=std::stoul(argv[6]);
         const std::string mode=argv[7];assert(workers>=1&&workers<=8&&batch>=1&&batch<=32&&count>=4&&count<=512);
         assert(shader_batch_limit(nullptr)==16&&shader_batch_limit("1")==1&&shader_batch_limit("32")==32);

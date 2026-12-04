@@ -1,4 +1,4 @@
-# RecompLauncher integration — PC v1.0.3
+# RecompLauncher integration — PC v1.0.4 Hotfix
 
 This package targets **Windows x64 and USA game v5.5.2**. Its manifest follows
 the upstream [integration guide](https://github.com/elripalda/RecompLauncher/blob/main/docs/ADD-SUPPORT.md)
