@@ -1,121 +1,57 @@
-# Status — sp2recomp v1.0.3
+# Status — sp2recomp v1.0.6
 
-Updated 2026-12-04. **v1.0.3 is the PC release number; the supported game is USA
-v5.5.2.** Earlier USA game 1.0.0 investigations are archived separately.
+Updated 2026-12-13. **v1.0.6 is the PC release number. The supported game is USA v5.5.2.** This remains an experimental Windows x64 port.
 
-## Verified for this release
+Download the [v1.0.6 Windows release](https://github.com/bangmcpe3321/sp2recomp/releases/tag/v1.0.6). See the [release notes](releases/v1.0.6.md), [package validation](releases/v1.0.6-validation.json) and [player guide](../v552/docs/PORTABLE-WINDOWS.md).
 
-- Windows x64 release layout and declared RecompLauncher entry points.
-- RecompLauncher 0.90.0-beta.70 accepts the manifest and opens Game → Add-ons.
-  Legacy Switch-key declarations preserve compatibility with that published app.
-- Twenty keyboard/mouse actions are exposed in Game Settings. Saved input names
-  are read from `recompdata/controls.json` and translated to runtime bindings.
-  Fifty-nine offline input checks include changed/cleared bindings, portable XML
-  migration, separate data roots, malformed input, and an actual fixture child's
-  environment. Interactive rebinding was not counted as a completed UI test.
-- Synthetic NUP setup, keyless import, repeated setup, retained-data rebuild and
-  invalid-input recovery passed without starting the game.
-- Play runs shader preparation first when needed. 70 subprocess checks verify
-  ordering, cache reuse/invalidation, manual mode, cancellation and partial/fatal
-  results. A real two-archive sample built and validated 282 shaders; its second
-  compile-only run reused the completed cache. Full-game coverage is not claimed.
-- 28 synthetic ticket/import checks pass. A real USA base XCI, v5.5.2 update
-  NSP and both DLC NSPs imported using bundled common tickets. Both modules
-  passed verification and setup reached Ready to play without launching the game.
-- Dynamic resolution and ultrawide default off. The RecompLauncher path retains
-  a 10 GiB private-memory guard and a 2 GiB free-system-memory floor.
-- Startup preparation translates up to 16 stages per compiler process, with a
-  16 MiB input bound. Each result still gets individual SPIR-V validation and
-  atomic publication; failed stages retry individually. Runtime first-use
-  translation keeps its existing path.
-- A 192-stage mixed cold-cache benchmark with six workers produced identical
-  SPIR-V/resources: 13.65 s average before, 4.17 s after (3.27x). Sampled peak
-  process-tree private memory rose from about 139 to 236 MiB. These are compiler
-  measurements, not gameplay FPS or full-game preparation guarantees.
-- The four affected native objects were rebuilt and linked with 737 unchanged
-  objects. Scheduler scenarios, real compiler failure/cancellation checks and
-  the compiler-only native path are checked without starting gameplay.
+## Verified release checks
 
-See the [v1.0.3 validation record](releases/v1.0.3-validation.json) for final package
-hashes and the [integration report](../v552/docs/RECOMPLAUNCHER.md) for scope.
+- The ZIP passed CRC validation and SHA-256 comparison for all 243 packaged files. The uploaded ZIP and checksum were verified before publication.
+- The packaged helper reports v1.0.6. RecompLauncher start and prepare entries both use `sp2recomp-helper.exe`.
+- The rebuilt helper passed 188 offline startup/shader-preparation checks, 101 portable control checks and 28 ticket/import checks. These fixtures do not establish interactive Easy Setup or gameplay coverage.
+- The package uses the previously gameplay-tested v1.0.6 renderer. Repeated manual Far-out Station tests on a Ryzen 5 5600H and RTX 3060 Laptop GPU confirmed normal textures, ink, lighting and UI for retained changes.
+- A fresh interactive Easy Setup and gameplay session from the final release ZIP has not been performed. The older import test runner references unavailable fixture files. The available ticket/import suite passed.
+- No game inputs, keys, extracted data, saves or player caches are included.
+
+## Changes in v1.0.6
+
+- Guarded reuse of uniform uploads, buffer ranges, texture-binding resolutions and command snapshots reduces repeated renderer preparation. Byte-identical CPU updates can retain existing snapshots after bounded checks. Source changes, GPU writes and upload lifetimes retain their required handling.
+- Streaming upload copies use the retained 64 KiB SSE2 threshold. Staging buffers and image capability results can be reused. Stage exit skips disjoint retained-command scans and prefers smaller idle image allocations within the existing 128 MiB bound.
+- Indexed prepared-shader storage, lossless CPU shader backing compression, cached module variants and hardware AES with a scalar fallback improve the startup and memory paths.
+- Aspect-preserving fullscreen presentation and optional FSR 1 are available. Ctrl+F3 opens session display controls.
+- Mouse capture is automatic while focused and releases for focus loss and settings. This addresses the old button-hold capture behavior. Vertical aiming or drift reported against v1.0.5 is not established as fixed.
+- Tutorial skipping is optional and Off by default. Save modification requires a verified backup. Backup failure disables skipping for that launch and attempts normal startup.
+- The old bundled launcher-window fallback is removed. Missing Easy Setup produces instructions and startup logs.
+- Known-pipeline recipe recording/preparation and diagnostic workflows are opt-in. They do not guarantee precompilation of every pipeline.
+
+The latest direct active-command index and command cleanup log-batching prototypes were excluded from the release. GPU-generated draws, parallel upload copying and other unproven shortcuts remain disabled by default. Shader-worker policy changes are deferred. DLSS, ray tracing, frame generation and 120 FPS simulation decoupling are unimplemented.
 
 ## Gameplay and remaining limitations
 
-- The user has played story and Octo stages. An earlier Octo-stage screenshot
-  reported 7.74 GiB private memory after retention improvements. This is evidence
-  from one run, not a universal memory ceiling or proof every stage is stable.
-- A steady 60 FPS is not established. Stage views and the Agent 8 outro can still
-  run below the target, and stutters remain under investigation.
-- The mesh-pool crash is a separate unresolved issue. More host RAM does not
-  establish a fix for that fault.
-- Opaque terrain in the reveal-the-path Octo stage remains a rendering issue.
-- Linux, Proton, Steam Deck, macOS and online/multiplayer behavior are unverified.
+- Sustained 60 FPS and crash-free play in every stage are unverified. Heavy scenes can run below target. Manual routes differ, so measured improvements are not universal FPS promises.
+- Stage-transition pauses remain. Seven known shader stage/header translation rejections occur in the tested workload. Full-game shader and pipeline coverage is unverified.
+- Earlier mesh-pool crash reports and opaque terrain in the reveal-the-path Octo stage have no confirmed general fix.
+- AMD Radeon gameplay and gameplay on an 8 GB system are unverified. Testing an AMD CPU with an NVIDIA GPU does not establish Radeon compatibility.
+- Linux, Proton, Steam Deck, macOS and online/multiplayer behavior are unverified for this release.
 
-## Setup notes
+## Setup, memory and saved data
 
-A NUP or merged folder must already include USA v5.5.2. For encrypted base XCI/NSP,
-select the v5.5.2 update under Add-ons. Beta.70 cannot conditionally show an update
-row, so it appears optional there; the setup program still checks the game build.
-Keys are requested only for encrypted inputs. Beta.70 manages those legacy keys
-as shared files; newer upstream code reads the same declarations per game.
+Use **Easy Setup** in RecompLauncher **0.95.0-beta.1 or newer**. A NUP or merged folder must already contain USA v5.5.2. Encrypted base XCI/NSP inputs require the matching update and the player's console keys. Keys use per-game file selections. Select optional DLC under Add-ons.
 
-User files live under `recompdata`: game extraction, saves, caches, logs and
-controls. They are excluded from the release ZIP. Existing standalone saves and
-AppData preferences are not automatically copied into this edition.
+Dynamic resolution and ultrawide default Off. The default private-memory guard is 10 GiB. Standard mode checks for 5 GiB free RAM before launch and uses a 2 GiB runtime free-RAM floor. Low memory mode checks for 2 GiB before launch and uses a 1 GiB runtime floor with the automatic setting. Configurable floors and presets do not establish an 8 GB gameplay guarantee.
 
-## History
+Language selection remains available before Play. Files live under `recompdata`, including extracted content, saves, settings, logs and caches. Back up existing saves before upgrading. Standalone saves and AppData preferences are not automatically imported.
 
-- [Archived English README, status and technical research](README-history.md)
-- [Archived Vietnamese README](README-history_vi.md)
+## Normal Play and manual verification
+
+Normal Play checks a small completion record and saved cache stamps. Input-only changes do not invalidate compatible prepared shaders. Loading still validates shader data. Content/compiler changes or incomplete preparation trigger the appropriate preparation path. Canceled or partial preparation never receives a valid completion marker.
+
+After editing game assets externally or suspecting cache damage, close the game and run **Verify Repair.cmd**. It validates cached shaders, preserves invalid entries under `recompdata/cache/shader-repair`, and rebuilds discoverable missing or damaged stages without starting gameplay. Shader/compiler compatibility changes preserve older outputs under `cache/shader-history`. `Prepare Shaders.cmd` remains available for an explicit preparation pass.
+
+## Earlier evidence
+
+The [v1.0.3 validation record](releases/v1.0.3-validation.json) and its compiler benchmarks describe that older release. They are historical evidence and do not replace the v1.0.6 package record.
+
+- [Archived English documentation](README-history.md)
+- [Archived Vietnamese documentation](README-history_vi.md)
 - [Older reverse-engineering status](../doc/STATUS.md)
-
-Beta.70 still requires selecting `title.keys` for encrypted archives. A bundled
-common ticket can supply a matching entry missing from that file; personalized
-tickets still need an exported matching entry. Older manually imported entries
-with blank release tags can fail to retain setup completion; the affected local
-entry was repaired separately. See [release notes](releases/v1.0.3.md).
-
-Temporary startup captures are closed before translation without forcing a
-physical-disk flush for each input. They can be regenerated from game assets;
-validation and atomic cache publication still apply. Runtime first-use captures
-keep their existing flush behavior.
-
-## Launch feedback
-
-The portable launch window stays visible during asset checks, compilation,
-post-compilation cache verification and game startup. Cache checks show counts
-and elapsed time. It closes after a game window is visible (or startup ends).
-Compiler-only preparation still exits without starting gameplay. Cancellation
-was verified with native compiler-only tests and synthetic startup windows.
-Cache verification reduces repeated ancestor/stat queries but retains per-file
-SPIR-V header, size, timestamp and metadata checks. Cold HDD startup and live
-gameplay performance of this UI update have not been measured.
-
-## Normal Play and manual Verify / Repair
-
-Normal portable Play checks a small completion record and the saved index's
-file stamp, rather than opening every shader file. An existing completed index
-is adopted once after a bounded structure check. The renderer retains its
-validation when shaders are loaded. Shader compatibility is separate from the
-native executable, so mouse/input updates keep completed preparation. Known
-setup/content, shader/compiler or index changes trigger preparation again;
-shader/compiler changes preserve the old cache under `cache/shader-history`
-before preparing compatible outputs. Canceled or partial
-preparation is not marked complete. Direct edits to individual game assets are
-not detected by this quick path: run manual verification after those edits.
-
-For a full check, close the game and run **Verify Repair.cmd** in the installed
-folder. RecompLauncher also offers **Open Verify / Repair** under Game Settings;
-this opens the maintenance folder containing the same shortcut. The supported
-launcher action API opens folders rather than executing arbitrary commands.
-
-Manual verification runs the shipped SPIR-V validator over cached shaders,
-preserves invalid entries under `recompdata/cache/shader-repair`, and rebuilds
-missing or damaged stages discoverable in game/DLC assets. It never starts the
-game. Cancel stops owned compiler work. Saves and game inputs are not changed.
-`Prepare Shaders.cmd` remains available for an explicit asset/precompile pass.
-
-The helper CLI is `--verify-shaders --data=<portable-data-folder>`. Normal Play
-does not perform the full integrity scan. See the
-[manual verification record](https://github.com/bangmcpe3321/sp2recomp/blob/main/docs/releases/v1.0.3-manual-verify.json)
-for test scope. Cold HDD launch time and gameplay FPS have not been measured.
