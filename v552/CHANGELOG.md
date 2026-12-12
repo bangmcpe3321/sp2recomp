@@ -1,6 +1,6 @@
 # Changes
 
-## 1.0.6 — Unreleased
+## 1.0.6 — 2026-12-13
 
 - Reduce image cleanup pauses at stage exit by keeping more small idle
   allocations within the existing 128 MiB limit and trimming excess gradually.
@@ -23,7 +23,7 @@
   50.9 FPS in comparable-draw samples on the test PC; routes vary and sustained
   60 FPS remains unmet. Keep GPU-generated draws, parallel copying, position
   hints and other unproven shortcuts off. Preserve saved graphics/input choices
-  and prepared-shader compatibility. Downloadable release preparation is pending.
+  and prepared-shader compatibility. This remains an experimental release.
 
 - Make skipping the opening tutorial optional and Off by default. Back up the
   actual portable save folder; if verification fails, disable skipping for that
@@ -80,7 +80,7 @@
 - Add opt-in memory-owner measurements; sampling remains off by default.
 - Local compression gameplay reached a 6.09 GiB process peak and closed normally;
   workloads differ, so this is not a controlled comparison or an 8 GB guarantee.
-- This version is in source review and remains unreleased.
+- See the v1.0.6 release notes for remaining limitations.
 
 ## 1.0.5 — 2026-12-05
 

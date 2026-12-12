@@ -1,6 +1,6 @@
 # Changes
 
-## 1.0.6 — Unreleased
+## 1.0.6 — 2026-12-13
 
 - Reduce bulk stage-exit image cleanup and skip disjoint retained command scans.
 - Retain byte-identical uniform uploads after bounded CPU write checks.
@@ -17,7 +17,7 @@
   about 8% higher FPS in comparable-draw samples on the test PC. Preserve
   prepared shaders, saves, controls and selected graphics settings; unproven
   GPU-generated/parallel-copy/position-hint experiments remain disabled.
-  Sustained 60 FPS remains unmet. Downloadable release preparation is pending.
+  Sustained 60 FPS remains unmet. This remains an experimental release.
 
 - Make skipping the opening tutorial optional and Off by default. Back up the
   actual portable save folder; if verification fails, disable skipping for that
@@ -74,7 +74,7 @@
 - Add opt-in memory-owner measurements; sampling remains off by default.
 - Local compression gameplay reached a 6.09 GiB process peak and closed normally;
   workloads differ, so this is not a controlled comparison or an 8 GB guarantee.
-- This version is in source review and remains unreleased.
+- See the v1.0.6 release notes for remaining limitations.
 
 ## 1.0.5 — 2026-12-05
 

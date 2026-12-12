@@ -13,16 +13,13 @@ dùng renderer NVN trên Vulkan. Bản phát triển PC **v1.0.6** sử dụng b
 Xem [tình trạng và các lỗi đã biết](docs/STATUS_vi.md). Port vẫn đang thử nghiệm;
 chưa xác nhận 60 FPS ổn định hoặc không crash trong mọi màn chơi.
 
-Bản **v1.0.5** bổ sung chọn ngôn ngữ và thiết lập giảm bộ nhớ đang thử nghiệm.
-Xem [ghi chú phát hành](docs/releases/v1.0.5.md).
-
-**v1.0.6 đang được chuẩn bị phát hành.** Xem [dự thảo thay đổi](docs/releases/v1.0.6.md)
-về renderer, khởi động, bộ nhớ, điều khiển và hiển thị. Bản này vẫn còn các giới hạn
-được nêu trong ghi chú. Liên kết tải bên dưới vẫn là v1.0.5.
+**v1.0.6** cải thiện chuẩn bị renderer, dọn tài nguyên khi thoát màn chơi,
+chẩn đoán khởi động, tự giữ chuột và hiển thị toàn màn hình. Bổ sung FSR 1
+tùy chọn và bảng thiết lập trong game. Xem [ghi chú phát hành](docs/releases/v1.0.6.md).
 
 ## Chơi game
 
-1. Tải và giải nén [bản Windows x64 v1.0.5](https://github.com/bangmcpe3321/sp2recomp/releases/tag/v1.0.5).
+1. Tải và giải nén [bản Windows x64 v1.0.6](https://github.com/bangmcpe3321/sp2recomp/releases/tag/v1.0.6).
 2. Trong RecompLauncher, chọn **Developer → Add a build**, mở thư mục có
    `recomplauncher.json`, rồi chọn **Set Up** với NUP hoặc thư mục game USA v5.5.2.
    XCI/NSP game gốc đã mã hóa cần update v5.5.2 và khóa từ máy Switch của bạn.

@@ -7,7 +7,7 @@ The local v1.0.6 performance update enables the tested renderer cache defaults
 and faster large-buffer uploads through normal Play. The manual same-build
 comparison on the test PC recorded about 8% higher FPS in comparable stage
 samples; results vary by scene and hardware. Existing graphics choices and
-prepared shaders are preserved. This update is in release preparation and remains unreleased.
+prepared shaders are preserved. This update remains experimental.
 
 The local helper also enables conservative bounds for upload-cache invalidation
 scans. Streaming copies retain the 64 KiB threshold after gameplay comparisons;

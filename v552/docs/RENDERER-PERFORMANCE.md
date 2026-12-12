@@ -13,7 +13,7 @@ Station comparison recorded 54.9 FPS on versus 50.9 off for pipeline-free
 1,000-1,499-draw samples, with median intervals 17.7 versus 19.1 ms. Manual
 routes vary; this supports the local candidate rather than a universal gain or
 sustained 60-FPS claim. AMD Radeon gameplay remains untested. Prepared shader
-compatibility is unchanged. This integration is in release preparation and remains unreleased.
+compatibility is unchanged. This integration remains experimental.
 
 Under **Game Settings → Display → Graphics preset**, Enhanced preserves the
 existing 2580x1080 and LOD/mipmap/16x-filtering mods. Performance disables those

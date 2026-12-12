@@ -1,0 +1,1243 @@
+{
+  "version": "1.0.6",
+  "file_count": 243,
+  "archive_name": "sp2recomp-v1.0.6-Windows-x64.zip",
+  "archive_size": 221898335,
+  "archive_sha256": "965c3597424325c9ef66b8047b9a481b0484a412b088f8c9ba85db23f0fddf6d",
+  "runtime_sha256": "3fc662fe8d952f99b0571382cd98e1cd54967b85e158a5d48e9391e089848983",
+  "files": [
+    {
+      "path": "BUFFER-TEXTURE-LOOKUPS.md",
+      "sha256": "d14ff4dcb5acaf2b572bf0d92d60df284de06a38f30dbe34cc630e71798acb52",
+      "size": 5442
+    },
+    {
+      "path": "CHANGELOG.md",
+      "sha256": "cb587e93c0442c66fb0ab1efb071f3524e8aa5d5f1f0912d3c039a75f157ee4c",
+      "size": 9915
+    },
+    {
+      "path": "DESCRIPTOR-INPUT-VALIDATION.md",
+      "sha256": "6f5e4652a63b5e9e94d4d75522da88a56408c515bfed553b49710a7aec2b90e1",
+      "size": 7535
+    },
+    {
+      "path": "FSR-ASPECT.md",
+      "sha256": "b294b7a5128213a864a7521361ebc98584facb684e5068e5126f37c94b2ce77d",
+      "size": 4859
+    },
+    {
+      "path": "INDEXED-SHADER-CACHE.md",
+      "sha256": "3ede18a00d3808cb27baf7591d0ad822d4a8de2f904ef43d883446e437f0fbc7",
+      "size": 2380
+    },
+    {
+      "path": "launcher-LICENSE.txt",
+      "sha256": "0a8f0df152eb7ae37ed4e950911fd359594420a19ecca6b2a9ea4063e27747e6",
+      "size": 1271
+    },
+    {
+      "path": "libzstd.dll",
+      "sha256": "8f07e1112ed283e5cd2798833e9a3c32d8961381bc36da04af57a1b0ca9bd40b",
+      "size": 1277302
+    },
+    {
+      "path": "modules.json",
+      "sha256": "912a4522d154347b0916562c786d6db1b88606ee47b18a39553f974151111e57",
+      "size": 854
+    },
+    {
+      "path": "Prepare Shaders.cmd",
+      "sha256": "4ff0b0fd0340a5c810e5b63f578fb179539a751d38f33a74f4ddbeb9a564a4fa",
+      "size": 325
+    },
+    {
+      "path": "README.md",
+      "sha256": "363ec9b7e71136149e1da502e6ff91af7175a9c35a4972d36f98d54035634b81",
+      "size": 12396
+    },
+    {
+      "path": "recomplauncher.json",
+      "sha256": "2c955f0571d3e9e0ab466e64a5bac6b4912bfee00c84f61ea1be20b299d029b1",
+      "size": 17916
+    },
+    {
+      "path": "RECOMPLAUNCHER.md",
+      "sha256": "6b04e30c99725d3b7f07bd6863b21d900536b3b63ec9b632b11ffef5d53ab340",
+      "size": 13457
+    },
+    {
+      "path": "RENDERER-PERFORMANCE.md",
+      "sha256": "0691119da89cf1a8f983237c04889e0df875a165bff63d7b8ba3d4304736ab9a",
+      "size": 7381
+    },
+    {
+      "path": "runtime-LICENSE.txt",
+      "sha256": "6466066caf0162b4af89a3108a778843fa21f98dc8a0bc254fe08ededd04faa3",
+      "size": 1067
+    },
+    {
+      "path": "SDL3.dll",
+      "sha256": "66844f10251cc1c10619ed5d8e4e3224f564900ee6d69ba87d63de782addae40",
+      "size": 2848768
+    },
+    {
+      "path": "sp2-v552.exe",
+      "sha256": "3fc662fe8d952f99b0571382cd98e1cd54967b85e158a5d48e9391e089848983",
+      "size": 513835520
+    },
+    {
+      "path": "sp2recomp-helper.exe",
+      "sha256": "564dfee023405a37681cb6f2107c3d6dc0e7f09d30327d8f89f961175fcbc383",
+      "size": 1831936
+    },
+    {
+      "path": "SPLATOON3-RENDERER-COMPARISON.md",
+      "sha256": "bf72986b8a26491af1f309ef92332cb2599db769d299e95eadccdf40851cf9f8",
+      "size": 9791
+    },
+    {
+      "path": "TEMPORAL-UPSCALING.md",
+      "sha256": "b96e55a9c68f6f8a807cc299b528bad5fd2bd9f3e50d6378682c2eba92ca4ed2",
+      "size": 4503
+    },
+    {
+      "path": "UPLOAD-CACHE-NODES.md",
+      "sha256": "275e42903acf9ff548db3c034737ce0d655df757a87c514dd49d19ac1907affc",
+      "size": 2099
+    },
+    {
+      "path": "Verify Repair.cmd",
+      "sha256": "ff36ebf0fa49b1714f80fbcb78f32834ba1f934846c029b1dfd36a601b53c4b0",
+      "size": 393
+    },
+    {
+      "path": "licenses/Gommon-LICENSE.txt",
+      "sha256": "7c4d2d326bad3f254fc09dfce4db3c38a9ca8e587d1acf698f9ab65e338c3fa9",
+      "size": 1088
+    },
+    {
+      "path": "licenses/hactool-LICENSE.txt",
+      "sha256": "bde8a8c9f1fdcecaec2dd6f4733ed939a5ff2317a72126668e61ecae049eb5ab",
+      "size": 739
+    },
+    {
+      "path": "licenses/Humanizer-LICENSE.txt",
+      "sha256": "e24ec7f2eea5c5f4b3e2c08308109ba99b49b4b56ea7ff0e0a178f2bdd4bbce8",
+      "size": 1565
+    },
+    {
+      "path": "licenses/MsgPack-LICENSE.txt",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+      "size": 11357
+    },
+    {
+      "path": "licenses/RecyclableMemoryStream-LICENSE.txt",
+      "sha256": "7d6aa3550cf7aeb25ef542f616d8ead585633e3b607c65e1db4aa804e4971a91",
+      "size": 1093
+    },
+    {
+      "path": "licenses/Ryujinx-LICENSE.txt",
+      "sha256": "781bbdf040b7d0286c47cca6bffdb9148dfe751c0c9cabdf1a1752412a2e56b4",
+      "size": 1081
+    },
+    {
+      "path": "licenses/SDL-LICENSE.txt",
+      "sha256": "1c040b8271b37e5076359f8fd54240e371114112924d2df81ef87c7d6a1dfdfd",
+      "size": 884
+    },
+    {
+      "path": "licenses/shader-compiler-NOTICES.txt",
+      "sha256": "f49fcaa106acd866091126250713c059872596c4bbdd920f91b594b8c56e0768",
+      "size": 780
+    },
+    {
+      "path": "licenses/SPIRV-Tools-LICENSE.txt",
+      "sha256": "7d52847928f607914a1218a7afd40d8d0fe1570dcf094205c276c8aa52d5a816",
+      "size": 12900
+    },
+    {
+      "path": "licenses/Spv-Generator-LICENSE.txt",
+      "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+      "size": 1023
+    },
+    {
+      "path": "licenses/System-CodeDom-LICENSE.txt",
+      "sha256": "d7a68596ab69b06f51ca278a6545148e4269a9381c26d597c13df5d88e08cf5b",
+      "size": 1139
+    },
+    {
+      "path": "licenses/System-CodeDom-NOTICES.txt",
+      "sha256": "0ef4dce1f4e8965f19a3b8b2f984f337d5c35e5aaf7f8a36b95aec66c301963a",
+      "size": 11591
+    },
+    {
+      "path": "licenses/zstd-LICENSE.txt",
+      "sha256": "7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8",
+      "size": 1549
+    },
+    {
+      "path": "maintenance/README.txt",
+      "sha256": "2f485bef61ef1cfa9dabcdb860867a477982e9e99a924f85710eaa3d0a8a5f4f",
+      "size": 583
+    },
+    {
+      "path": "maintenance/Verify Repair.cmd",
+      "sha256": "69611ba87e1f49d00dd6bb99b1dd98273e6aa6ffe181c7dc6ef4ebec7559ea55",
+      "size": 64
+    },
+    {
+      "path": "tools/hactool.exe",
+      "sha256": "01e6ccb916c74071645df84f13e05d0185c9b2f5d748e469c84a157a53395cf9",
+      "size": 1212209
+    },
+    {
+      "path": "tools/shader-compiler/bundled-runtime.json",
+      "sha256": "54b0fb06739a2474380e8f42eb3b2ac4bb0b5730ba8735f383080caa656b38a9",
+      "size": 36845
+    },
+    {
+      "path": "tools/shader-compiler/Gommon.dll",
+      "sha256": "1648a882b8986d660e8e0063445c41abb0641fe57edc49143af165c3f00f2bd7",
+      "size": 109056
+    },
+    {
+      "path": "tools/shader-compiler/Humanizer.dll",
+      "sha256": "2769ed8265b691a5482c72506ed274dc52446fa1641997a8c12c66f5b9263d39",
+      "size": 643760
+    },
+    {
+      "path": "tools/shader-compiler/Microsoft.IO.RecyclableMemoryStream.dll",
+      "sha256": "631a5fc41df9498d032c0655ebd0e1209430ccffbec55667d89c2566b338ccc0",
+      "size": 65968
+    },
+    {
+      "path": "tools/shader-compiler/MsgPack.dll",
+      "sha256": "c7fe37ad67035bffbb634a497847a94496b96de755d42bbce1a3518cac0dd889",
+      "size": 1267712
+    },
+    {
+      "path": "tools/shader-compiler/Ryujinx.Common.dll",
+      "sha256": "6a4ed90f796344a513b09a057ebb616db0b4604e8f29ffc1784fc4e7db10784d",
+      "size": 375808
+    },
+    {
+      "path": "tools/shader-compiler/Ryujinx.Graphics.Shader.dll",
+      "sha256": "aad0e167d0925bbaf9b07551abbc1b48941a0b7b53ab82236474ec43362aded7",
+      "size": 644608
+    },
+    {
+      "path": "tools/shader-compiler/spirv_harness.deps.json",
+      "sha256": "a7bd294ae181441349a3f76d4c3a2e57510a70ea952ba0a21ff76c640181e697",
+      "size": 35326
+    },
+    {
+      "path": "tools/shader-compiler/spirv_harness.dll",
+      "sha256": "65fdced73346bd28196b1b840eb3d5609620a7509f7836d056697bf33b5e0f2d",
+      "size": 34816
+    },
+    {
+      "path": "tools/shader-compiler/spirv_harness.runtimeconfig.json",
+      "sha256": "52eccff0b97c55480c64b3a6d8dcb244f5fd098d0645dba8581d3e2190d4ea4a",
+      "size": 435
+    },
+    {
+      "path": "tools/shader-compiler/spirv-val.exe",
+      "sha256": "d1930e9772e19d0a7393a6c17cbbfc09959afa8ad87e37300391a4631e9aab68",
+      "size": 2737592
+    },
+    {
+      "path": "tools/shader-compiler/Spv.Generator.dll",
+      "sha256": "3abc130dceebab0a671e21c7385f7973e6036ae120c9c1b96419bc7fff20ac81",
+      "size": 137216
+    },
+    {
+      "path": "tools/shader-compiler/System.CodeDom.dll",
+      "sha256": "5aec78c69334fc1cd1c926f4a9c857260dd2e03ff1739e96def1d68296b86b8b",
+      "size": 187224
+    },
+    {
+      "path": "tools/shader-compiler/runtime/dotnet.exe",
+      "sha256": "21a46f1e5235cf4e844b9de5429f0e198b9c97a41f0503a66442f1d639ca3ee6",
+      "size": 167208
+    },
+    {
+      "path": "tools/shader-compiler/runtime/LICENSE.txt",
+      "sha256": "7f6839a61ce892b79c6549e2dc5a81fdbd240a0b260f8881216b45b7fda8b45d",
+      "size": 9519
+    },
+    {
+      "path": "tools/shader-compiler/runtime/ThirdPartyNotices.txt",
+      "sha256": "deb4427a295e1ed474b0d81c5a0d972c1b550b9a715cda939cdfa9236b1b418f",
+      "size": 78887
+    },
+    {
+      "path": "tools/shader-compiler/runtime/host/fxr/10.0.12/hostfxr.dll",
+      "sha256": "838591885c5396fb0588a3aedc2f3e841d3afc67570868b1bce615264005a44c",
+      "size": 379688
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/.version",
+      "sha256": "5821d4886ce8720fea8a95a798a003e0a31197de1efc4fd22fa6a008eecfa3a8",
+      "size": 51
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/clretwrc.dll",
+      "sha256": "7a2186201c87bbc597a1b8b26facd88e68f03be4c4a4211fd65cc6595c72e45b",
+      "size": 317736
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/clrgc.dll",
+      "sha256": "65e2f97d263824bfb9f75f92e66ebd22229aaf3a5faddef9345811d856c8840e",
+      "size": 674088
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/clrgcexp.dll",
+      "sha256": "23a8050ec68542989b6da6cc906a90faf8a14e6416fd2871a260b781b1c374ae",
+      "size": 711464
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/clrjit.dll",
+      "sha256": "0749d8fc8e944d0576e1bb47120f87add8f875e5cd8968995633063fc79256f6",
+      "size": 2092328
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/coreclr.dll",
+      "sha256": "128aee8c62a673d64739e585e3876b61133571cec83a46240a62581d5465639b",
+      "size": 4614992
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/createdump.exe",
+      "sha256": "315307159925d33eb604186a512901d080ecfc4cd8b8198030a7d398c6af2b0b",
+      "size": 71552
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/hostpolicy.dll",
+      "sha256": "e92a2e71eeeaf7c574e905935b3e3724ef29bade44317659dbe06f505e99dbe0",
+      "size": 378664
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/Microsoft.CSharp.dll",
+      "sha256": "2000912f2fc52e0c64ed893d79f4e7b143502540fb7170b5ae5fcea7099ba431",
+      "size": 980776
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/Microsoft.DiaSymReader.Native.amd64.dll",
+      "sha256": "70e4b89978ce57ef87b28f4921f3140c383b04aa96e7f3bdb3c4ebb898fd8a72",
+      "size": 2377016
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/Microsoft.NETCore.App.deps.json",
+      "sha256": "db6bf68420f350411629571d31aea9232f05e9464e0f48f306041efd0971615d",
+      "size": 29720
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/Microsoft.NETCore.App.runtimeconfig.json",
+      "sha256": "31c8ce517cddc0deaceb26b5dff6ba5df55ac4e06e9afd0026e51faca23dc8a4",
+      "size": 54
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/Microsoft.VisualBasic.Core.dll",
+      "sha256": "2666b24eb6e295476b44abd057ea250fd5957db9c1c7adee6a223a747ddfe3d2",
+      "size": 1193768
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/Microsoft.VisualBasic.dll",
+      "sha256": "e192508adde6a758138a5a8e28998dccb64e7f45eaf30d8ab3564f87749028b1",
+      "size": 17192
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/Microsoft.Win32.Primitives.dll",
+      "sha256": "6c21472b0ae2f9b484a97614fad5485a22f18f9f19ee1adb9ceb3ed8ddb072d7",
+      "size": 15656
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/Microsoft.Win32.Registry.dll",
+      "sha256": "76849cfde4369f3ae93e28261fe5e1010dbf1332f7da95c98543cba9b03961c0",
+      "size": 116520
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/mscordaccore_amd64_amd64_10.0.1226.42308.dll",
+      "sha256": "86c29a7b945525135de16c3dcb71e3b8517848c459cbb21395b352d4e6bba09c",
+      "size": 1356640
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/mscordaccore.dll",
+      "sha256": "86c29a7b945525135de16c3dcb71e3b8517848c459cbb21395b352d4e6bba09c",
+      "size": 1356640
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/mscordbi.dll",
+      "sha256": "753e92805f3886221f56dcfc07191ad7ee44235bf689db0490bdf777f25e9175",
+      "size": 1237888
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/mscorlib.dll",
+      "sha256": "b698595367a7d4fa57ccacab73751fde0bb8f2415345c62cdfe7ced890da2c0c",
+      "size": 59728
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/mscorrc.dll",
+      "sha256": "f0d8c7491d4659a4c5a4c00615255a60e05634f311162c2775a51e03c070c9e0",
+      "size": 133968
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/msquic.dll",
+      "sha256": "b7158d427b01c70483bb3d80c5211e387dd98e9471c8a70e4484d449de9157e8",
+      "size": 536344
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/netstandard.dll",
+      "sha256": "3dc81dbc9dacd28261632c94410859eda24c2db50cd6c14309cbb2a434b50c57",
+      "size": 100648
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.AppContext.dll",
+      "sha256": "d9dd9fa44e019f27172d6b2662e2b6038f48c270912ac8aae53d4d909da7e9be",
+      "size": 15144
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Buffers.dll",
+      "sha256": "a1a35f5524e2f831d08ca55f702fbddcb8c6dfecd264f0f563d81a1c8b8280bd",
+      "size": 15144
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Collections.Concurrent.dll",
+      "sha256": "082f4bc0da1141eb65111b6da633d75624adfb7bb067d7ee90c5622c8b30885b",
+      "size": 231248
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Collections.dll",
+      "sha256": "df6f2037eabee28100184e92f7536427ba2f086c1110629804d466b124bc4d54",
+      "size": 296744
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Collections.Immutable.dll",
+      "sha256": "b527dd7b2beb82c22aa39787298cbeb33f3eac9eb9b83a0f0271353421db28db",
+      "size": 976680
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Collections.NonGeneric.dll",
+      "sha256": "aa4d5216d066c91cb489f63c6cbfcaf1f47b6e74e070db45639d3460454fc60b",
+      "size": 104232
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Collections.Specialized.dll",
+      "sha256": "e31af1f866e880844e027be59f545b9a6b34108e0b0680ebe3fbc19a53070819",
+      "size": 104272
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.ComponentModel.Annotations.dll",
+      "sha256": "e3be2d35d81e6475c64110cfc099895b71df22c8b46a18c2d7c76a913b8ba903",
+      "size": 198480
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.ComponentModel.DataAnnotations.dll",
+      "sha256": "d40e8c7062e6b9ce11ba83eab3d26be0eec8066b99970ea88b8e87fb75f411bd",
+      "size": 16720
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.ComponentModel.dll",
+      "sha256": "e3b6f75864ee944898540937c1f300e04f44a1b2729516f0bbf948589a8b14b2",
+      "size": 30544
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.ComponentModel.EventBasedAsync.dll",
+      "sha256": "cc84fe814ef5e58271d83193e328f8ec220efd4696d90af9a7c4690c10451495",
+      "size": 46888
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.ComponentModel.Primitives.dll",
+      "sha256": "1e2451184c287409ea25acde3c90f25950bf34d16458a6e52a94ca4292434f62",
+      "size": 79656
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.ComponentModel.TypeConverter.dll",
+      "sha256": "10dae312a6697718f8ce3dfcdb17d6ae4b74687c765d74d50de8a8e69e08f5e7",
+      "size": 767784
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Configuration.dll",
+      "sha256": "3952a72e1f18774f16952b46c20e80ed2bc601a06eca01f33fa924c738022a9c",
+      "size": 19240
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Console.dll",
+      "sha256": "3b85daf02a3d9ed99b84bb1c639fe8b1ced46d8d157fa56f525f6b8c5be43b3e",
+      "size": 169808
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Core.dll",
+      "sha256": "ac23faf1b37fa49f1b117baad951a65609e799a6e669a6df06d3552677e0c086",
+      "size": 23336
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Data.Common.dll",
+      "sha256": "66bdd62047ee460e2ce2c33d15dd1173ac97997b2745864a905179594f821acc",
+      "size": 2770728
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Data.DataSetExtensions.dll",
+      "sha256": "aeeae0755c8c7f6747765cdf82fa43182e320e97f2035e3a0a19f21905e6c113",
+      "size": 15656
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Data.dll",
+      "sha256": "49f52958a2a6e461d0fd7a47e54a199eb263c69ecfcc0fc684b73b5918ebf466",
+      "size": 25424
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Diagnostics.Contracts.dll",
+      "sha256": "6c05cacd9b61b08ae75f2d783cc402b0b5fc848e3d68c29c10b93897cc083e8b",
+      "size": 16208
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Diagnostics.Debug.dll",
+      "sha256": "8b160ffe7518588bf64e13c01c6dcb2ef504d64f38bbf0f198d31e7b698db92c",
+      "size": 15656
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Diagnostics.DiagnosticSource.dll",
+      "sha256": "6267c1bd1bdf2bdd4b5748b885b0adcda10f18697adfea8488a19a009ad44fdb",
+      "size": 501544
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Diagnostics.FileVersionInfo.dll",
+      "sha256": "e94f158142e93834dec3100bde3313935517d549ff36c65819a06d3104dec427",
+      "size": 46928
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Diagnostics.Process.dll",
+      "sha256": "51a57fbe918f8b68930c090792b718fc0850ea12da869d50b97a3796af29a740",
+      "size": 329552
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Diagnostics.StackTrace.dll",
+      "sha256": "8f6397c1e2ba9b8b8bfa317962151b5035049ce8d6b3575e5027a0d0eeacc797",
+      "size": 46888
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Diagnostics.TextWriterTraceListener.dll",
+      "sha256": "1bf165cee916a854e1150f489e4348ce94755359d5fcdcc0bc2bbbe6a7102bdd",
+      "size": 67368
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Diagnostics.Tools.dll",
+      "sha256": "841c5e2b6c171fa9aaff0fc6295f3fbc93dc5dcab44118b62f1c942bb674aff2",
+      "size": 15144
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Diagnostics.TraceSource.dll",
+      "sha256": "8445c7f1bbaae6cffde60e2c9a8753faaa5100255fbe31d0a1927d9d9bb7f194",
+      "size": 141096
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Diagnostics.Tracing.dll",
+      "sha256": "9563d5eec35f94d13a5e62eaa9535dbe0e9ea474f055da132fb8af46b0b01263",
+      "size": 16208
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.dll",
+      "sha256": "ef135f0bda0c41e142fdbd67b93e5aa7911916cb250f7df302f4151a3bbfa380",
+      "size": 50472
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Drawing.dll",
+      "sha256": "585a8da9952d715f8de7a7b1879b59d68ff8608b92f6ed1c5f0e1d251180d3c6",
+      "size": 20304
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Drawing.Primitives.dll",
+      "sha256": "17585b32ca91bac8ccff2ef1c6ddf62ee9ea5efc552928c3a9d1b868394246e9",
+      "size": 132944
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Dynamic.Runtime.dll",
+      "sha256": "c0eac30c791db8c1a2b50b61c50d029f4ddd0eadfdd35433745001688a3e7466",
+      "size": 16168
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Formats.Asn1.dll",
+      "sha256": "a163fe5f96d1689f1bc1ac531b38c3aba95792ac7dd52231d325d658947fbcfd",
+      "size": 239440
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Formats.Tar.dll",
+      "sha256": "44c9984f269a158915195fd32007f22c3bb692dcfeb933cda8ea45a3ac6cd1ce",
+      "size": 272168
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Globalization.Calendars.dll",
+      "sha256": "e0f3f3f6e4acc7b6755782fed5cb075ecf70beee4fc5d404579ae99bc0883ef2",
+      "size": 15656
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Globalization.dll",
+      "sha256": "66902cffd057673b4b77aa68faf80d33ffa4c94510e61db2a067943cc53b7702",
+      "size": 15696
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Globalization.Extensions.dll",
+      "sha256": "be0390557cc72078a7217cf94fd44b9ab66aa30838c00a92aa78c62469c44aa0",
+      "size": 15144
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.IO.Compression.Brotli.dll",
+      "sha256": "0a59a95787ee15784d73079fdd5dc555b78659a6c560b6cbbf0d7452e638df89",
+      "size": 83752
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.IO.Compression.dll",
+      "sha256": "c942747f84b730887090f5e0cf86d164c0ee402e524dce2750e06a6df48513fb",
+      "size": 419624
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.IO.Compression.FileSystem.dll",
+      "sha256": "4aeec2c0189f73ba8122f05c0d759008ddae1a8873b167cc8a558d53f2af80e1",
+      "size": 15184
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.IO.Compression.Native.dll",
+      "sha256": "4d174b78aa8b3516c7e3cec0355dfe9ae570894055c377d2e5565d077a9a7a1e",
+      "size": 937256
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.IO.Compression.ZipFile.dll",
+      "sha256": "2da76eb281740be485b5637da8c60fe0ce12bc2848d1a1a81ce144fa74313e18",
+      "size": 100176
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.IO.dll",
+      "sha256": "388400ccb189b819d6ec5f1ef70710a39641d93ed5b870fc9324866b75dfb78b",
+      "size": 15656
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.IO.FileSystem.AccessControl.dll",
+      "sha256": "f7f9ed6cdab35274711e9345266784ec332ae8040db184d141c70e7941fbbec5",
+      "size": 104232
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.IO.FileSystem.dll",
+      "sha256": "c251f33b29382c47b773d907463edd9fe978a06e39efd5670ef3b3b1d4f8c2b7",
+      "size": 15656
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.IO.FileSystem.DriveInfo.dll",
+      "sha256": "0a7f3dd2fb6147a3fc046aeac8501d764effe5a3d8cfa56d2b244aa50b874b98",
+      "size": 55120
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.IO.FileSystem.Primitives.dll",
+      "sha256": "d3b21b8b38e48c6b4d1cb5cfe9adfe4abad7b3353601febd3c7e4027f9ef9c6b",
+      "size": 15144
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.IO.FileSystem.Watcher.dll",
+      "sha256": "8ab1704e4bd171056ec5a11e886d5199d05a641c6d0233c53d4766bf30328dd3",
+      "size": 87848
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.IO.IsolatedStorage.dll",
+      "sha256": "2272a8bde18ed0e7c9e54ece9b849b9be76c90b978909d2b2fc94cf0ccbce427",
+      "size": 87848
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.IO.MemoryMappedFiles.dll",
+      "sha256": "6e8b281ecb2f0f5e7aad3980f61d8812caa6b37884737f542f95410a76663e0e",
+      "size": 83752
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.IO.Pipelines.dll",
+      "sha256": "ee9f0fd6c659f50799afd103c6ed9c5e408967e28dfa059bddf4b0a3fd2557dd",
+      "size": 190248
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.IO.Pipes.AccessControl.dll",
+      "sha256": "1102f25a6e88f2fae81e4cd3628d8ef826f847b9c9b6a4d32ff8b37e0300da35",
+      "size": 15656
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.IO.Pipes.dll",
+      "sha256": "3804f9992861122e60990b0765d0b50b33cdc2e4d89d26d9dbf8641d1d0134a2",
+      "size": 165712
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.IO.UnmanagedMemoryStream.dll",
+      "sha256": "ad6a5f859589e1951103a00f45566da079cf87bd8b03f0c6ad985a6f39f19c5a",
+      "size": 15696
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Linq.AsyncEnumerable.dll",
+      "sha256": "925208e8ac40ac3f7b988aba6ccbbb58adac38ad1876a7d97ee137be6c21a653",
+      "size": 1292072
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Linq.dll",
+      "sha256": "284d38945b6e92e847129bd28af458b19818d0f2181f79882888ab2003f4c519",
+      "size": 698192
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Linq.Expressions.dll",
+      "sha256": "8830f4a6a6982f53cfbb54f992858ee36b4994a6ff6e6078c39627e77bef282f",
+      "size": 3639080
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Linq.Parallel.dll",
+      "sha256": "aa6068e3d8f6b2e492cc63dcaad6b02942edbae445cb2b88c24f1850b25c49f5",
+      "size": 775976
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Linq.Queryable.dll",
+      "sha256": "b3b3a9c1b87a51dacd46a3f9ec392c5d05e449152d44d6bd495df0994350e2fa",
+      "size": 182056
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Memory.dll",
+      "sha256": "f8f9d38efd6b0de30954d6bf1f353e9617bfb36d3d245c013a3b12be9f6bd88a",
+      "size": 161576
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Net.dll",
+      "sha256": "481b38c912f8779b3510cd00f079e45096ea22b6defdaab66780d5ac3ae6986a",
+      "size": 17192
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Net.Http.dll",
+      "sha256": "b98ed0cb80dd54c33fc049f33af5448710752155bbd5cc8cbcd932e01f066801",
+      "size": 1746768
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Net.Http.Json.dll",
+      "sha256": "a9fe81ba3c048f9977e0099800eefd570a49be723c555725da57ba797c92b4e0",
+      "size": 128848
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Net.HttpListener.dll",
+      "sha256": "3dfe11fb30c5f84c911d9562be6c2037113cd8976ef2def3550ac415ae58955b",
+      "size": 534312
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Net.Mail.dll",
+      "sha256": "b585a55ee67c80d7f02a84d50d626d279c7aa77fd3e38206b434bd20c181eedc",
+      "size": 481064
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Net.NameResolution.dll",
+      "sha256": "e786c0940f5322f0ad6e8e34e7b582e5b050df0fb2230329325307e61bfd994c",
+      "size": 124712
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Net.NetworkInformation.dll",
+      "sha256": "7e8791833eb2d0aea77b119fed3cab8bf501f6a553155cc1c4e5b1c02f65593b",
+      "size": 157520
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Net.Ping.dll",
+      "sha256": "06bb307343db955a312634d00ba5e097cf5168a901284437592c28d780804e33",
+      "size": 91984
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Net.Primitives.dll",
+      "sha256": "4dbb41a178ef013a898327152eccd146228dd2eb83859b9bb36078333b41f0f1",
+      "size": 210728
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Net.Quic.dll",
+      "sha256": "af5b52cdee62d014af677c411530a3fde5c1c368adecb8f83dcfe9246e8bbe73",
+      "size": 358224
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Net.Requests.dll",
+      "sha256": "ed82d9d0b7942b2b02c5744a4591fbe2316879618adfc5660c9f111f814155f2",
+      "size": 374568
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Net.Security.dll",
+      "sha256": "a78bd713e807729f15b0e085c67fd6cbfefa85736a2618512d4ff1212759eba5",
+      "size": 665424
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Net.ServerSentEvents.dll",
+      "sha256": "c0b1944020d0e5688b90fba9f29209e367674e29d2020f700c302994d5417eda",
+      "size": 83752
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Net.ServicePoint.dll",
+      "sha256": "84fa83cd96e62fda02991b8a8e99fa1c7b3ac08807b04f7486a896cfe6b4a760",
+      "size": 15144
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Net.Sockets.dll",
+      "sha256": "645c56d637ce15976998119e50722a911315682ce141b4aab98874ce1b063f3a",
+      "size": 530216
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Net.WebClient.dll",
+      "sha256": "defa7bbf90c77ed01d6add53f678e4adfbcf97f3b1152affec06e652d327f1a2",
+      "size": 165672
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Net.WebHeaderCollection.dll",
+      "sha256": "74d66f776b4c15936a7b887f47ceb8bf277dbe82e71a78dd3ea5d02502b081e7",
+      "size": 63312
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Net.WebProxy.dll",
+      "sha256": "408e3daabb3f42b4f1b72a1e1def38f12ba58eb9d23dca620086819cf7484195",
+      "size": 42832
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Net.WebSockets.Client.dll",
+      "sha256": "f308a69b9ee1ac982f53d1d94374f4972a7e3c700742901ff7c2bbfb570019d2",
+      "size": 104232
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Net.WebSockets.dll",
+      "sha256": "c014a074d408c71011e26eac69be85003a852cfe115e8608bb5d4fd70536eb2e",
+      "size": 243496
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Numerics.dll",
+      "sha256": "35adc9360421b3b7a3d50399cb2c651c160158d7e8c302907acbce5f61f4a4f7",
+      "size": 15184
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Numerics.Vectors.dll",
+      "sha256": "a9a980ee33ed0c798a5e1960c4557521f465ac9e0987dfd2c3049d53b1f2fa5a",
+      "size": 15656
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.ObjectModel.dll",
+      "sha256": "2179bb19f335b4fcacd0994ad2ccfdac6840deff09c7889debfe9dbb5b88a3e6",
+      "size": 79656
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Private.CoreLib.dll",
+      "sha256": "1125acc8106c43fc8bad2d203c4c4485df6182d292846c2fff415c1040c54678",
+      "size": 16033576
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Private.DataContractSerialization.dll",
+      "sha256": "8c07a5333c4e938cad8ac8f24b5965121bc0622442a352cbe81c58f17c2349a8",
+      "size": 2062120
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Private.Uri.dll",
+      "sha256": "b15c84d2120e1ec9612c66ba59bc3d7e67d841e2bce7b7d0478cb212537539b4",
+      "size": 255824
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Private.Xml.dll",
+      "sha256": "d71e72a7a9de324352edd281a46466b51bd0bdd2831b1573f8d3bae8bd2dd4a6",
+      "size": 7788328
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Private.Xml.Linq.dll",
+      "sha256": "c832b73de9783e6929ca5ff4863fc313e13ef7cfb5965c52587c4f77f6e037a7",
+      "size": 390952
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Reflection.DispatchProxy.dll",
+      "sha256": "bf93a361c0bba8497889c9f7713add5968ba39394f9e6bda27e86294c6c43560",
+      "size": 75600
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Reflection.dll",
+      "sha256": "95059346d6271dd6d0322cc321e5fb8cceab662f550c67aee7615059e41739bb",
+      "size": 16168
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Reflection.Emit.dll",
+      "sha256": "09059981bbeea0fdc5df589be5d7e3937d57e22bec4d78ceb492c587926fc238",
+      "size": 309032
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Reflection.Emit.ILGeneration.dll",
+      "sha256": "6b42ddd05b0ca1c7342d73ea9f401fe588044215d65c67b756deb780f0894a26",
+      "size": 15656
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Reflection.Emit.Lightweight.dll",
+      "sha256": "d2724a2b7b46146877ec1f6e400c49ea05f84bdd31f3bba52ae139ee68a4f779",
+      "size": 15656
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Reflection.Extensions.dll",
+      "sha256": "ceb1b81e1eb488d87bd43d16dc54450b2a78e0b653c44c988aae2a20abc162bc",
+      "size": 15144
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Reflection.Metadata.dll",
+      "sha256": "82973e772017944a0548e445f30757595d95fe99e1f5c4a446df8c4db04b1c18",
+      "size": 1156904
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Reflection.Primitives.dll",
+      "sha256": "c2bbd885d03da5e880667c228ac1f56a5f3a72ea37d43f010ada000adc33da28",
+      "size": 15656
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Reflection.TypeExtensions.dll",
+      "sha256": "7cac73ed746ce05a4a2f1e61dd52d41322ecc6ba84cfec463380f49487031459",
+      "size": 42792
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Resources.Reader.dll",
+      "sha256": "20bdb5d302b5e28f6042c9f281cfa3ae2f2358544cc40783052fe5abf6aa859b",
+      "size": 15144
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Resources.ResourceManager.dll",
+      "sha256": "f709eb5cf16e26679782784c428825019785fcc7085562092425d4999bece03d",
+      "size": 15696
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Resources.Writer.dll",
+      "sha256": "684836486b9ba2817efa3099118860d259fd16db0c4c0533d42cad8c6c165b62",
+      "size": 50984
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Runtime.CompilerServices.Unsafe.dll",
+      "sha256": "6e685ec0477b21a688cd38bfcafc673888cdf186c99df3c96fab352e96d6fdc8",
+      "size": 15184
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Runtime.CompilerServices.VisualC.dll",
+      "sha256": "5fd85d3d7b47a921bdf48bf938c6615a49a4a3d493e1ea199f1b997c709618f4",
+      "size": 30504
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Runtime.dll",
+      "sha256": "76be53624f64b23d0249dfa0bbe85390086de7c44bfd490642ea86c6faaf44af",
+      "size": 44840
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Runtime.Extensions.dll",
+      "sha256": "3d7b517d4fd89ee58c53e0f642cc9be42e7a8669b51a85e861dafe118067cbfd",
+      "size": 17704
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Runtime.Handles.dll",
+      "sha256": "985457a3e6a67e96a445ee0fb69b2d58bcdadc4c964253fb63e2d5061a36b050",
+      "size": 15656
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Runtime.InteropServices.dll",
+      "sha256": "e5eb1679f3579c9141e2bb9dbdce62624a623f38d299805cc1de07bacd21841f",
+      "size": 112464
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Runtime.InteropServices.JavaScript.dll",
+      "sha256": "5ba32bcde2d72362db2d6e02763ece79fa35bc878b50493e956ce594307e997f",
+      "size": 50984
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Runtime.InteropServices.RuntimeInformation.dll",
+      "sha256": "c26d9f94329422bd000f28f6c65fdc162bf9397a6d29e418a189d4ca49c5c3ec",
+      "size": 15656
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Runtime.Intrinsics.dll",
+      "sha256": "b07694ec91f3a200acf0f8b37c6ce5fcf05126a9198ae156d839fa5ca8439dc5",
+      "size": 17192
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Runtime.Loader.dll",
+      "sha256": "9b9b2a4f0358d9146e76178ddb87d019be380c78baa7dac853493d45df089f03",
+      "size": 15656
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Runtime.Numerics.dll",
+      "sha256": "8ac94fb810c092a9297a903762e79a75ae07d7229d0721540c391f86d3d5d220",
+      "size": 354128
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Runtime.Serialization.dll",
+      "sha256": "d565fc261ca98cbd14833821f777860291e8a0f775de7aee91778a9f6647f6f4",
+      "size": 17192
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Runtime.Serialization.Formatters.dll",
+      "sha256": "5e8e957c6b7a63132555ede5bcf5fe6a59934c83300e28074ec6e9845ecdd17f",
+      "size": 124712
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Runtime.Serialization.Json.dll",
+      "sha256": "2fd71e3545dab4fc89b3fe54d13a1142f26a0cf187ebe375b3f7fa210fcb2596",
+      "size": 15656
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Runtime.Serialization.Primitives.dll",
+      "sha256": "f96093940e64d8eead98c86de9773d3c9d12c2b033bc6b1312ac88398303fdf3",
+      "size": 38696
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Runtime.Serialization.Xml.dll",
+      "sha256": "eedb66ea2cd1a26cc45a46d6631209ccbec959af82208872a93b3ae52f189222",
+      "size": 16680
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Security.AccessControl.dll",
+      "sha256": "cdc304f9ddb32023adb8db8953e56711c9b64462e4341d0b62e87ccd19dc7b10",
+      "size": 227112
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Security.Claims.dll",
+      "sha256": "c53c8a7e95d8296f951872fdd2e6334d11c20bffd4322f1a088773bf9dcaa3c2",
+      "size": 100176
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Security.Cryptography.Algorithms.dll",
+      "sha256": "eb99ae7dbe058a1b015aba6769ce1f65155b7ff51ff9a7203fcf6d7cdea5fef7",
+      "size": 17232
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Security.Cryptography.Cng.dll",
+      "sha256": "7319f97896d92a7d0729cf28dc6c4d1f797c1520b656ee01a780eec726ec2c16",
+      "size": 16168
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Security.Cryptography.Csp.dll",
+      "sha256": "4002af141e9cb29875b677841adf64a9681e5672c2595492dcbc161460d4e121",
+      "size": 16208
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Security.Cryptography.dll",
+      "sha256": "e0a839a540e47343b53a936b32d91599a3470005228d50fd0b896f8bbdcc65b0",
+      "size": 2549544
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Security.Cryptography.Encoding.dll",
+      "sha256": "994494aec7760f40fade2264aa7c13eebae36360f0b1399a7134bb19c9d58fda",
+      "size": 15656
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Security.Cryptography.OpenSsl.dll",
+      "sha256": "1a8902bbad1b577a98bec62a8472105dc1e9a253e390f69fbe3d167e93206968",
+      "size": 15656
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Security.Cryptography.Primitives.dll",
+      "sha256": "194cccea9354bb248e44c954b5373f9069163f8f21524b3ee4b3185fe436bc15",
+      "size": 15656
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Security.Cryptography.X509Certificates.dll",
+      "sha256": "7439c3b90bc2ee49a9275b28ed29052b4d48b45999ac1b7d25593033b1bb8dd6",
+      "size": 16680
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Security.dll",
+      "sha256": "d8efd304765e859369698efef9b3ca707defa8e142721fe5605d7a2de7d38375",
+      "size": 18256
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Security.Principal.dll",
+      "sha256": "1d3e351058be3a33214b23b308fe57f78cd6fd4d8fad448fc84cbbe7376129f9",
+      "size": 15144
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Security.Principal.Windows.dll",
+      "sha256": "2311a3f92971de918943573dfb66e04e25c1d543663951eb24e8eb1a0dcd4251",
+      "size": 178000
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Security.SecureString.dll",
+      "sha256": "73aac97072b7deefa4de9647bf822162224f1452ad467841b989ff89d4d94595",
+      "size": 15696
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.ServiceModel.Web.dll",
+      "sha256": "ce91013ee3a9a9d69a85e258f7749e6ece488295d7cb66f7c1079f2e8678fc5e",
+      "size": 16680
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.ServiceProcess.dll",
+      "sha256": "63fc498c9d04e3c4345dfdb8016ad0639d54562dd7d8c707c072792c854df944",
+      "size": 15696
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Text.Encoding.CodePages.dll",
+      "sha256": "226e216e33c94ef7594bdffe670ba4dc5907151c113cb41ac9e9d570227e1765",
+      "size": 862032
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Text.Encoding.dll",
+      "sha256": "5e347db6b4f9b2746d50e1ac85be2d9cc7dc4038fde98ac4295bc7030c83cda9",
+      "size": 15696
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Text.Encoding.Extensions.dll",
+      "sha256": "8f51b9535db64fe027a40d6076200b1a6b0889bf05f62bb8e68c3eb083c7f113",
+      "size": 15656
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Text.Encodings.Web.dll",
+      "sha256": "d20431f20d992e71a4e82e5f25c822474e2f4097d8527972d3d78ea1f26e47c3",
+      "size": 124752
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Text.Json.dll",
+      "sha256": "fa99f413be21ed5f484a09093fe5f0beba7de3062cf9cc9f847dbf8108dba55a",
+      "size": 1890128
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Text.RegularExpressions.dll",
+      "sha256": "060bcc88a688e687ff1404b83b5fb5cf17e19ec57f33d5b8a48ab494da83c134",
+      "size": 1034064
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Threading.AccessControl.dll",
+      "sha256": "66d618b5522b3e4f7a3c7f2bd872fc378fa6f9bbdca3636854eb1a8cb948e631",
+      "size": 75560
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Threading.Channels.dll",
+      "sha256": "afc5deb3c32b3f64bced2025d0b01b316d41b691ebc6ccb1a2ec445ad4c15e39",
+      "size": 157480
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Threading.dll",
+      "sha256": "6c32ed1bf8067e4169e8feddd15e6489b89d19d1c7aae1520a551b57745d0a60",
+      "size": 83792
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Threading.Overlapped.dll",
+      "sha256": "89fde15f8e520c4bcbc6cbfdceba2baed8670cdf52399a4cd7a21c6efb276c1a",
+      "size": 15696
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Threading.Tasks.Dataflow.dll",
+      "sha256": "a895b0c73d3a1afc4d89c1d9e445ed447af12864c25aad2c4cb7398ff50aa934",
+      "size": 472872
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Threading.Tasks.dll",
+      "sha256": "f80b21f7dae04377b73945456cabe25e2ab1f4b564095aed546c2aa571644567",
+      "size": 16680
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Threading.Tasks.Extensions.dll",
+      "sha256": "f148e3a1414b7c2763ae21529ad79ad759f7cfd3c885256b64b0d2209dec2613",
+      "size": 15696
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Threading.Tasks.Parallel.dll",
+      "sha256": "6fa359bdbebb56be96339f244ed41658afcead5e010074da470df1115d1e7699",
+      "size": 132904
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Threading.Thread.dll",
+      "sha256": "ce71949bb1ea67b686e799128582015ebf8758f1107e59e43f342ece3f662930",
+      "size": 15696
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Threading.ThreadPool.dll",
+      "sha256": "58fbc6c4b9c72087152fd0f0670a527098c00b0c19ba8d0979d3ca5ce07c6936",
+      "size": 15656
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Threading.Timer.dll",
+      "sha256": "9e4620846572f49aeb476aa99405071b4bbd0df4323e4e232787ed73642b1ee5",
+      "size": 15144
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Transactions.dll",
+      "sha256": "56abfca0350c111d077b3d86a2469ea3da4fccc1871f7c51a8b4fdb664bb0ede",
+      "size": 16720
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Transactions.Local.dll",
+      "sha256": "8d0283a311a16333ffb6f966d9765e4d8b866777ad99291a93b30db349a15bc4",
+      "size": 640808
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.ValueTuple.dll",
+      "sha256": "07a5347f6a597e5e0d72109efa1a525697e8c3f74fb0029005500f8ebbf9187a",
+      "size": 15696
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Web.dll",
+      "sha256": "bc260b3db247ad9a6e4a82a275da85c3691a41272cc745cb7eaefcf1f31cc817",
+      "size": 15144
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Web.HttpUtility.dll",
+      "sha256": "2cedef51b0a2c2b84240583339ecf2422c650e3388aa46f3494160b93b673887",
+      "size": 63272
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Windows.dll",
+      "sha256": "716eee98ceee87d38f0b301224462f8442aa793f4b1b9c3ffac315753320ab37",
+      "size": 15696
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Xml.dll",
+      "sha256": "277a84ba155fe7808a514f32694a8157ec9f0eeeef00ef9643e5250004054ff0",
+      "size": 23376
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Xml.Linq.dll",
+      "sha256": "ae04903b25717fa4695e7e63489091f0d461e791e0bd264c6c85250d668f540d",
+      "size": 15696
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Xml.ReaderWriter.dll",
+      "sha256": "8e48fed4d12bcffff01e8059caafb564697275797d2f5ec6823fdd82b87fe938",
+      "size": 21840
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Xml.Serialization.dll",
+      "sha256": "489694401c60905cb6dca8ef0bf738cb609cd45b337126a01c825b913086ba43",
+      "size": 16208
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Xml.XDocument.dll",
+      "sha256": "3ff858607de5146051498a7124ef983bea280d86e165f993516c6c26af81cfb5",
+      "size": 15696
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Xml.XmlDocument.dll",
+      "sha256": "a50b9b3a03596e36e73e7a7d54f4d018e8dcfaa7fe79e8cf900af8838ef3ec36",
+      "size": 15656
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Xml.XmlSerializer.dll",
+      "sha256": "0b7d057c2b5b2272e8d4096a755edfd96f3cf03ab9aaa3fef54b462bf48d517e",
+      "size": 17744
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Xml.XPath.dll",
+      "sha256": "c817b11c58d95fa942fbc62a4cfa8219e16dafa5641eb004cb2be424028ed5d8",
+      "size": 15656
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/System.Xml.XPath.XDocument.dll",
+      "sha256": "5bcd27a7e93515b745993f6dda51391033883cb8a1a8a2e3dad5caed3548f0da",
+      "size": 30504
+    },
+    {
+      "path": "tools/shader-compiler/runtime/shared/Microsoft.NETCore.App/10.0.12/WindowsBase.dll",
+      "sha256": "0ec46a38f29a234b9a4d0ae9364c8322f661a47c831c5b948f2787b7ca12dbbd",
+      "size": 16208
+    }
+  ],
+  "archive_crc_and_all_file_hashes": "PASS",
+  "manifest_entry_points": "PASS",
+  "forbidden_inputs_absent": "PASS",
+  "helper_offline_checks": {
+    "startup": 188,
+    "controls": 101,
+    "ticket_import": 28
+  },
+  "fresh_interactive_easy_setup": false,
+  "fresh_final_archive_gameplay": false,
+  "renderer": "Previously gameplay-tested v1.0.6 image-retirement baseline. Active-command index and log batching excluded.",
+  "limits": [
+    "Experimental port. Sustained 60 FPS unverified.",
+    "Stage-transition pauses and seven known shader translation rejections remain.",
+    "AMD Radeon gameplay and 8 GB gameplay unverified."
+  ],
+  "date": "2026-12-13",
+  "source_branch": "release/v1.0.6"
+}
