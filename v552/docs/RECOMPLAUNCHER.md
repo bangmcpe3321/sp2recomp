@@ -1,4 +1,9 @@
-# RecompLauncher integration — PC v1.0.5
+# RecompLauncher integration — PC v1.0.6
+
+The local build exposes **Diagnostics → Descriptor input validation** (Off by
+default). Its research mode compares the original buffer-descriptor outputs;
+it enables no skipping or FPS optimization. See
+[descriptor input validation](DESCRIPTOR-INPUT-VALIDATION.md) for scope and logs.
 
 This package targets **Windows x64 and USA game v5.5.2**. Its manifest follows
 the upstream [integration guide](https://github.com/elripalda/RecompLauncher/blob/main/docs/ADD-SUPPORT.md)
@@ -9,9 +14,13 @@ not claimed. Published packages retain the manifest shipped with that package.
 ## Entry points and files
 
 Both `start.program` and `prepare.program` select the separate
-`sp2recomp-RecompLauncher.exe`. `--prepare` verifies/imports the player's copy;
+`sp2recomp-helper.exe`. `--prepare` verifies/imports the player's copy;
 `--play` builds the game process environment and runs `sp2-v552.exe` directly.
 The original standalone launcher is neither invoked nor installed over.
+The integration helper does not open the legacy launcher window. Starting it
+without Easy Setup arguments exits with code 1 and instructions to complete
+Easy Setup in RecompLauncher. The message is saved in `logs/startup-error.log`
+and appended to `logs/launch-progress.log`; no compiler/game child is started.
 
 The ZIP contains the game program, separate launcher, SDL3/zstd, native hactool,
 shader-translation dependencies, module metadata, instructions and notices.
@@ -43,6 +52,28 @@ are read only from the player's selected files.
 
 ## Settings and input bindings
 
+**General → Skip opening tutorial** is optional and defaults to **Off**. Turn it
+on before Play to advance the opening tutorial goals through the game's normal
+transitions. The helper must first create and byte-verify a save backup under
+`{data}/tutorial-skip-backups/`. Portable backups copy the actual `{data}/saves/`
+folder. If backup creation or verification fails, skipping is disabled for that
+launch and normal startup is attempted without tutorial-skip changes to saves
+or tutorial goals. The warning is recorded in the native game log. Changing
+this setting does not invalidate the shader cache.
+
+**Display → Graphics preset** selects Enhanced (existing behavior) or Performance
+(original game sizing/filtering). **Diagnostics → Renderer recording** defaults
+to bounded Timing capture. Close normally to save `logs/performance-frames.csv`.
+See [heavy-stage profiling](RENDERER-PERFORMANCE.md) for comparison instructions,
+recording limits and the distinction between host wait time and GPU execution.
+
+The local v1.0.6 build also exposes **Display → FSR 1 upscaling** (off by default)
+while retaining the game's original rendering dimensions. Presentation preserves the selected game
+aspect with black bars. See [FSR and aspect validation](FSR-ASPECT.md) for limits.
+Press **Ctrl+F3** while playing for session-only FSR, sharpening, fullscreen and
+FPS/RAM controls. The panel blocks game input but does not pause the game.
+Startup-only settings remain in RecompLauncher and require a restart.
+
 Choose **Game Settings → General → Game language** before pressing Play. The
 selection is saved by RecompLauncher and applies on the next launch; English (US)
 is the default. Available choices match the USA dump's message assets: English
@@ -54,7 +85,10 @@ Switch Pro input, mouse aiming and twenty keyboard/mouse actions. Native binding
 chips write human-readable names to `{data}/controls.json`. The portable launch
 path translates them to the game's `NX_BIND_*` virtual-key values on every start.
 Up to four keys/buttons per action are supported; clearing all chips unbinds it.
-F1/F3/F11 are reserved, and the runtime does not support mouse-wheel bindings.
+F3/F11 are reserved; F1 is available for normal bindings. Mouse aim captures
+automatically while focused, releases for Alt-Tab or the Ctrl+F3 settings panel,
+and recaptures on return/panel close. Right mouse does not control capture.
+The runtime does not support mouse-wheel bindings.
 
 Setup initializes this file from this edition's `launcher/settings.xml`, if
 present. Existing standalone AppData preferences remain separate. Invalid input
@@ -143,6 +177,11 @@ set `SP2_LAUNCH_PROGRESS=0` to keep status logging without opening the helper UI
 Status is written to `recompdata/logs/launch-progress.log`.
 
 ## Normal Play and manual Verify / Repair
+
+Completed shader caches are consolidated once into a read-only indexed file for
+runtime loading. This first, cancellable pass can take several minutes on HDD
+and needs additional disk space. Later Play checks a small pack receipt rather
+than rebuilding it. See [indexed shader storage](INDEXED-SHADER-CACHE.md).
 
 Normal portable Play checks a small completion record and the saved index's
 file stamp, rather than opening every shader file. An existing completed index

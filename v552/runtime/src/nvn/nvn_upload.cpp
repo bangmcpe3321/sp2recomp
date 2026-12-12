@@ -1,4 +1,5 @@
 #include "cpu_replay_profile.h"
+#include "resource_stall_profile.h"
 // Texture uploads (nvn_pipeline.h): guest pool memory into the host image, untiled, widened where the host stores a
 // format wider than NVN does, and checked against what the copies read (docs/nvn/DEBUG.md #50).
 #include <algorithm>
@@ -185,6 +186,7 @@ void clear_image(VkCommandBuffer cb, GpuImage& img, bool magenta) {
 
 void upload_texture(VkCommandBuffer cb, const Texture& t, GpuImage& img, uint64_t lo, uint64_t hi) {
     CpuReplayScope cpu_scope(CpuReplayStage::Transfers);
+    ResourceWorkScope upload_work(ResourceWorkKind::Upload,t.memory,img.width,img.height,t.format,t.storage_size,!img.uploaded);
     // The copy half of the same guard as transition()'s (nvn_image.cpp): vkCmdCopyBufferToImage is illegal inside a
     // dynamic-rendering instance (VUID-vkCmdCopyBufferToImage-renderpass). Loud on purpose.
     if (pass_open_any()) {
@@ -317,12 +319,14 @@ void upload_texture(VkCommandBuffer cb, const Texture& t, GpuImage& img, uint64_
         if (was_uploaded && layers == 1 && !full_upload() && hi != UINT64_MAX)
             y0 = std::min(rows, lo / row_stride), y1 = std::min(rows, (hi + row_stride - 1) / row_stride);
         if (y1 <= y0) return;
+        upload_work.phase(ResourcePhase::Staging);
         Upload u = upload_alloc((y1 - y0) * img.width * 4, 16);
         for (uint64_t y = y0; y < y1; y++) {
             const uint8_t* s = src + y * row_stride;
             uint32_t* d = reinterpret_cast<uint32_t*>(u.ptr + (y - y0) * img.width * 4);
             for (uint32_t x = 0; x < img.width; x++) d[x] = 0x00FFFFFFu | (uint32_t(s[x]) << 24);
         }
+        upload_work.phase(ResourcePhase::Encoding);
         VkBufferImageCopy r{};
         r.bufferOffset = u.offset;
         r.imageSubresource = {img.aspect, 0, 0, img.layers};
@@ -343,6 +347,7 @@ void upload_texture(VkCommandBuffer cb, const Texture& t, GpuImage& img, uint64_
         return clear_image(cb, img);
     }
     if (t.stride) {  // pitch-linear: rows as they are
+        upload_work.phase(ResourcePhase::Staging);
         uint64_t rows = (img.height + bh - 1) / bh;
         VkBufferImageCopy r{};
         r.imageSubresource = {img.aspect, 0, 0, img.layers};
@@ -369,14 +374,17 @@ void upload_texture(VkCommandBuffer cb, const Texture& t, GpuImage& img, uint64_
             u = upload(reinterpret_cast<const uint8_t*>(t.memory) + y0 * t.stride, staged, 16);
             r.bufferRowLength = t.stride / bytes * bw;
         }
+        upload_work.phase(ResourcePhase::Encoding);
         r.bufferOffset = u.offset;
         if (!copies_fit(t, &r, 1, u.offset, staged, bw, bh, host_bytes)) return clear_image(cb, img);
         transition(cb, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         p_vkCmdCopyBufferToImage(cb, u.buffer, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
         return;
     }
+    upload_work.phase(ResourcePhase::Untile);
     auto levels = deswizzle_texture(reinterpret_cast<const uint8_t*>(t.memory), t.storage_size, img.width,
                                     img.height, layers, img.levels, bw, bh, bytes, linear, t.block_height_gobs);
+    upload_work.phase(ResourcePhase::Other);
     if (levels.empty()) {
         log("nvn/vk: texture %ux%u format %#x: could not untile (%llu bytes)", img.width, img.height, t.format,
             (unsigned long long)t.storage_size);
@@ -387,6 +395,7 @@ void upload_texture(VkCommandBuffer cb, const Texture& t, GpuImage& img, uint64_
         return;
     }
     if (decode) {  // every level's blocks -> texels, tightly packed, then copied as an uncompressed image
+        upload_work.phase(ResourcePhase::Decode);
         uint32_t tb = bc_decoded_bytes(t.format), slices = img.view_type == VK_IMAGE_VIEW_TYPE_3D ? layers : img.layers;
         uint64_t total = 0;
         for (const auto& l : levels) total += uint64_t(l.width) * l.height * slices * tb;
@@ -401,16 +410,19 @@ void upload_texture(VkCommandBuffer cb, const Texture& t, GpuImage& img, uint64_
             copies.push_back(r);
             at += uint64_t(levels[k].width) * levels[k].height * slices * tb;
         }
+        upload_work.phase(ResourcePhase::Encoding);
         transition(cb, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         p_vkCmdCopyBufferToImage(cb, u.buffer, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, uint32_t(copies.size()),
                                  copies.data());
         return;
     }
     if (astc_decoded(t.format)) {  // RGBA8 texels from here on
+        upload_work.phase(ResourcePhase::Decode);
         decode_astc(t.format, linear, levels, layers, bw, bh);
         bw = bh = 1, bytes = host_bytes = 4;
     }
     // Widened, every offset in the linear buffer doubles (level offsets are multiples of the 4-byte texel).
+    upload_work.phase(ResourcePhase::Staging);
     uint64_t scale = widen ? 2 : 1;
     Upload u;
     if (widen) {
@@ -424,6 +436,7 @@ void upload_texture(VkCommandBuffer cb, const Texture& t, GpuImage& img, uint64_
     } else {
         u = upload(linear.data(), linear.size(), 16);
     }
+    upload_work.phase(ResourcePhase::Encoding);
     for (uint32_t k = 0; k < levels.size(); k++) {
         VkBufferImageCopy r{};
         r.bufferOffset = u.offset + levels[k].offset * scale;

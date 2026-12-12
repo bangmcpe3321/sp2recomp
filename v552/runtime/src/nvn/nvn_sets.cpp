@@ -1,4 +1,11 @@
 #include "cpu_replay_profile.h"
+#include "descriptor_input_memo.h"
+#include "prepared_buffer_bindings.h"
+#include "buffer_range_fastpath.h"
+#include "compact_uniform_upload.h"
+#include "parallel_upload_prepare.h"
+#include "upload_cache_epoch.h"
+#include "command_snapshot_cache.h"
 // The descriptor sets of a draw or dispatch (split from nvn_draw.cpp): the textures its bindings name, resolved once
 // per draw (gather_textures), the sets built from the bound state (build_sets) and bound (bind_sets), and the draw's
 // shared inputs. The replay's CPU shortcuts of docs/nvn/PERF-PLAN.md live here and in nvn_draw.cpp; NX_DRAW_SLOW
@@ -10,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 
@@ -194,6 +202,11 @@ struct HandleSlot {
 };
 constexpr uint32_t kHandleSlots = 2048;  // a course frame names a few hundred handles
 HandleSlot g_handle_slots[kHandleSlots];
+// Sampler bindings often keep the same handle across consecutive material draws.
+// Hints point only into the existing fixed table; their full key/generation is
+// rechecked after the replay mark. No image readiness/layout result is retained.
+HandleSlot* g_bound_handle_slots[kStages][32]={};
+uint64_t g_handle_hint_hits=0;
 uint64_t g_handle_generation = 1, g_handle_mark = 0;
 uint32_t g_handle_used = 0;
 uint64_t g_handle_hits = 0, g_handle_misses = 0, g_sets_skipped = 0;
@@ -203,7 +216,7 @@ void handles_reset() { g_handle_generation++, g_handle_used = 0; }
 
 // The slot of `handle` in the bound pools, filled on first use; null without a replay mark (NX_TEXTURE_RACE_OLD: a
 // lookup then answers as of now) or with NX_DRAW_SLOW. Valid until the next call.
-HandleSlot* handle_slot(uint64_t handle) {
+HandleSlot* handle_slot(uint64_t handle,HandleSlot** hint=nullptr) {
     CpuReplayScope detail_scope(CpuReplayStage::HandleResolve);
     uint64_t mark = t_replay_mark;
     if (!mark || draw_slow(kSlowHandles)) return nullptr;
@@ -212,12 +225,19 @@ HandleSlot* handle_slot(uint64_t handle) {
     if (mark != g_handle_mark) handles_reset(), g_handle_mark = mark;
     handle &= 0xFFFFFFFFull;  // 20 bits of texture id, 12 of sampler id
     uint64_t tp = g_state.texture_pool, sp = g_state.sampler_pool;
+    if(hint&&*hint){
+        HandleSlot& s=**hint;
+        if(s.generation==g_handle_generation&&s.handle==handle&&s.texture_pool==tp&&s.sampler_pool==sp){
+            ++g_handle_hits;++g_handle_hint_hits;return &s;
+        }
+    }
     uint64_t h = (handle + 1) * 0x9E3779B97F4A7C15ull ^ tp * 0xC2B2AE3D27D4EB4Full ^ sp * 0x165667B19E3779F9ull;
     for (uint32_t k = uint32_t(h >> 40);; k++) {
         HandleSlot& s = g_handle_slots[k & (kHandleSlots - 1)];
         if (s.generation == g_handle_generation) {
             if (s.handle != handle || s.texture_pool != tp || s.sampler_pool != sp) continue;
             g_handle_hits++;
+            if(hint)*hint=&s;
             return &s;
         }
         // Retain at least one quarter of the existing table as empty probe
@@ -225,6 +245,7 @@ HandleSlot* handle_slot(uint64_t handle) {
         // resolution path; existing keys still keep their first snapshot.
         if (g_handle_used >= kHandleSlots * 3 / 4) {
             ++g_handle_uncached;
+            if(hint)*hint=nullptr;
             return nullptr;
         }
         s = HandleSlot{};
@@ -232,6 +253,7 @@ HandleSlot* handle_slot(uint64_t handle) {
         lookup_handle(handle, s.texture, s.sampler, &s.view, &s.has_sampler);
         s.object = s.texture ? get<Texture>(s.texture) : nullptr;
         g_handle_used++, g_handle_misses++;
+        if(hint)*hint=&s;
         return &s;
     }
 }
@@ -251,18 +273,35 @@ struct ConstantsBlock {
     std::array<uint8_t, 0x1000> bytes;
 };
 constexpr size_t kBlocks = 32;  // more distinct ones in a submit: copied per draw, as before
+// Viewport combinations outnumber driver-constant tables during scene entry.
+// Keep immutable, stable-address support blocks bounded independently (~175 KiB).
+constexpr size_t kSupportBlocks = 128;
 std::vector<std::unique_ptr<SupportBlock>> g_support;
 std::vector<std::unique_ptr<ConstantsBlock>> g_constants;
 size_t g_support_used = 0, g_constants_used = 0;
+size_t g_support_last = kSupportBlocks, g_support_high_water = 0;
+uint64_t g_support_requests=0,g_support_hot_hits=0,g_support_fallbacks=0;
+uint64_t g_memo_mismatch_fallbacks[4]={};
 size_t g_constants_last[2] = {kBlocks, kBlocks}; // one borrowed slot per graphics stage, reset per submit
 
 const SupportBuffer* support_block(float width, float height) {
+    const bool track=descriptor_input_validation_on();
+    if(track)++g_support_requests;
+    auto matches=[&](size_t k){return std::memcmp(&g_support[k]->width,&width,4)==0&&std::memcmp(&g_support[k]->height,&height,4)==0;};
+    if(g_support_last<g_support_used&&matches(g_support_last)){
+        if(track)++g_support_hot_hits;
+        return &g_support[g_support_last]->sb;
+    }
     for (size_t k = 0; k < g_support_used; k++)
-        if (std::memcmp(&g_support[k]->width, &width, 4) == 0 && std::memcmp(&g_support[k]->height, &height, 4) == 0)
+        if (k!=g_support_last&&matches(k)){
+            g_support_last=k;
             return &g_support[k]->sb;
-    if (g_support_used == kBlocks) return nullptr;
+        }
+    if (g_support_used == kSupportBlocks){if(track)++g_support_fallbacks;return nullptr;}
     if (g_support_used == g_support.size()) g_support.push_back(std::make_unique<SupportBlock>());
+    g_support_last=g_support_used;
     SupportBlock& b = *g_support[g_support_used++];
+    g_support_high_water=std::max(g_support_high_water,g_support_used);
     b.width = width, b.height = height;
     b.sb = support_buffer_defaults();
     support_buffer_set_viewport(b.sb, width, height);
@@ -332,6 +371,126 @@ VkDescriptorBufferInfo buffer_of(VkCommandBuffer cb, const void* bytes, uint64_t
     return {u.buffer, u.offset, n};
 }
 
+bool compact_storage_reads_on(){static const bool on=[](){const char* e=std::getenv("NX_COMPACT_STORAGE_READS");return e&&e[0]=='1';}();return on;}
+uint64_t g_compact_storage_requests=0,g_compact_storage_admitted=0,g_compact_storage_old_bytes=0,g_compact_storage_new_bytes=0;
+VkDescriptorBufferInfo storage_buffer_of(VkCommandBuffer cb,const std::vector<const ShaderInfo*>& shaders,
+                                        const DescriptorBinding& binding,const uint8_t* source,uint64_t size,bool written){
+    uint64_t minimum=0x10000;
+    bool allowed=compact_storage_reads_on()&&compact_uniform_alignment()&&!written&&!all_write_backs()&&!draw_slow(~0u)&&
+        size<=0x10000&&binding.set<2&&binding.binding<64&&binding.count==1&&binding.type==DescriptorType::StorageBuffer&&
+        binding.nvn.index>=0&&binding.nvn.index<16&&!shaders.empty();
+    // Reject the WHOLE program if any stage's storage writes are unknown or
+    // nonzero. This also excludes writable aliases at a shared Vulkan binding.
+    if(allowed)for(const ShaderInfo* shader:shaders)if(!shader||!shader->masks_known||shader->written_storage){allowed=false;break;}
+    if(compact_storage_reads_on())++g_compact_storage_requests;
+    if(allowed){
+        minimum=compact_uniform_minimum(size,minimum,compact_uniform_alignment());++g_compact_storage_admitted;
+        g_compact_storage_old_bytes+=std::max<uint64_t>((size+15)&~15ull,0x10000);
+        g_compact_storage_new_bytes+=std::max<uint64_t>((size+15)&~15ull,minimum);
+    }
+    // Preserve the original live/composed GPU-written read and write-back paths.
+    return buffer_of(cb,source,size,minimum,written);
+}
+
+// A bound read-only uniform frequently repeats before the source is invalidated.
+// Retain its already prepared ring slice per NVN uniform slot, rather than repeat
+// read_upload/dedup's lookup. This is NOT a cached descriptor set or guest bytes.
+// Resolve the source pointer anew, and never bypass the GPU-written-region path.
+struct UniformUploadHint {
+    const uint8_t* source=nullptr;
+    uint64_t size=0,padded=0,epoch=0;
+    VkDescriptorBufferInfo info{};
+};
+UniformUploadHint g_uniform_upload_hints[kStages][18];
+// A uniform slot can alternate between several objects' blocks. Keep three
+// additional non-owning slices per slot, with exactly the primary's guards.
+// No byte ownership, invalidation lifetime or GPU-written admission is widened.
+UniformUploadHint g_uniform_upload_alternates[kStages][18][3];
+uint8_t g_uniform_upload_next[kStages][18]{};
+uint64_t g_uniform_alternate_hits=0;
+bool uniform_alternates_on(){
+    static const bool on=[](){const char* e=std::getenv("NX_UNIFORM_HINT_ALTERNATES");return e&&e[0]=='1';}();return on;
+}
+uint64_t g_uniform_hint_hits=0,g_uniform_hint_misses=0;
+uint64_t g_uniform_range_hint_hits=0;
+uint64_t g_compact_uniform_requests=0,g_compact_uniform_reduced=0,g_compact_uniform_requested_bytes=0,g_compact_uniform_bound_bytes=0;
+VkDescriptorBufferInfo uniform_buffer_of(VkCommandBuffer cb,const uint8_t* source,uint64_t size,uint64_t minimum,
+                                        int stage,int index){
+    CpuReplayScope detail_scope(CpuReplayStage::BufferPrepare);
+    if(const auto alignment=compact_uniform_alignment();alignment&&!draw_slow(~0u)){
+        const auto original=std::max<uint64_t>((size+15)&~15ull,minimum);
+        minimum=compact_uniform_minimum(size,minimum,alignment);
+        ++g_compact_uniform_requests;g_compact_uniform_requested_bytes+=original;
+        g_compact_uniform_bound_bytes+=std::max<uint64_t>((size+15)&~15ull,minimum);
+        if(minimum<original)++g_compact_uniform_reduced;
+    }
+    static const bool no_dedup=std::getenv("NX_NO_DEDUP")!=nullptr;
+    static const bool enabled=[](){const char* e=std::getenv("NX_UNIFORM_UPLOAD_HINTS");return !(e&&e[0]=='0');}();
+    const uint64_t padded=std::max<uint64_t>((size+15)&~15ull,minimum);
+    const uint64_t epoch=nx::nvn::uniform_upload_epoch();
+    UniformUploadHint* hint=stage>=0&&stage<kStages&&index>=0&&index<18?&g_uniform_upload_hints[stage][index]:nullptr;
+    const bool ranges=written_ranges_present();
+    const bool disjoint=!ranges||(buffer_range_fastpath_on()&&!written_overlaps(source,size));
+    const bool allowed=enabled&&!no_dedup&&source&&size&&hint&&!draw_slow(~0u)&&disjoint;
+    if(allowed&&hint->epoch==epoch&&hint->source==source&&hint->size==size&&hint->padded==padded){
+        ++g_uniform_hint_hits;if(ranges)++g_uniform_range_hint_hits;return hint->info;
+    }
+    if(allowed&&uniform_alternates_on())for(const auto& other:g_uniform_upload_alternates[stage][index]){
+        if(other.epoch==epoch&&other.source==source&&other.size==size&&other.padded==padded){
+            ++g_uniform_hint_hits;++g_uniform_alternate_hits;if(ranges)++g_uniform_range_hint_hits;return other.info;
+        }
+    }
+    ++g_uniform_hint_misses;
+    const auto info=buffer_of(cb,source,size,minimum);
+    // upload_alloc can rotate the ring while building a miss. Publish only a
+    // result whose entire preparation stayed in the same invalidation epoch.
+    if(allowed&&epoch==nx::nvn::uniform_upload_epoch()&&(!written_ranges_present()||(buffer_range_fastpath_on()&&!written_overlaps(source,size)))){
+        if(uniform_alternates_on()&&hint->epoch==epoch){
+            auto& next=g_uniform_upload_next[stage][index];
+            g_uniform_upload_alternates[stage][index][next]=*hint;next=uint8_t((next+1)%3);
+        }
+        *hint={source,size,padded,epoch,info};
+    }
+    else if(hint)hint->epoch=0;
+    return info;
+}
+
+// Immutable host support/driver blocks and shader-owned constant data already
+// have stable source identity. Remember their upload slice directly, bounded by
+// their existing host-block/stage slots; no map lookup or new copied ownership.
+constexpr size_t kImmutableUploadSlots=kSupportBlocks+kBlocks+kStages;
+struct ImmutableUploadHint {
+    const uint8_t* source=nullptr;
+    uint64_t bytes=0,padded=0,epoch=0,generation=0;
+    VkDescriptorBufferInfo info{};
+};
+ImmutableUploadHint g_immutable_upload_hints[kImmutableUploadSlots];
+uint64_t g_immutable_upload_generation=1,g_immutable_upload_hits=0,g_immutable_upload_misses=0;
+void immutable_upload_hints_reset(){++g_immutable_upload_generation;}
+bool immutable_upload_hints_on(){
+    // Keep experimental reuse opt-in until a controlled comparison establishes
+    // a gameplay benefit. Ordinary launches take the original preparation path.
+    static const bool enabled=[](){const char* e=std::getenv("NX_IMMUTABLE_UPLOAD_HINTS");return e&&e[0]=='1';}();
+    return enabled;
+}
+VkDescriptorBufferInfo immutable_upload_of(VkCommandBuffer cb,const uint8_t* source,uint64_t bytes,uint64_t padded,
+                                           size_t slot,bool guest){
+    static const bool no_dedup=std::getenv("NX_NO_DEDUP")!=nullptr;
+    const uint64_t epoch=g_descriptor_input_epoch,generation=g_immutable_upload_generation;
+    auto* hint=slot<kImmutableUploadSlots?&g_immutable_upload_hints[slot]:nullptr;
+    const bool allowed=immutable_upload_hints_on()&&!no_dedup&&source&&bytes&&hint&&!draw_slow(~0u)&&!written_ranges_present();
+    if(allowed&&hint->source==source&&hint->bytes==bytes&&hint->padded==padded&&
+       hint->epoch==epoch&&hint->generation==generation){++g_immutable_upload_hits;return hint->info;}
+    ++g_immutable_upload_misses;
+    VkDescriptorBufferInfo info;
+    if(guest)info=buffer_of(cb,source,bytes,padded);
+    else{const Upload u=dedup_upload(source,bytes,padded,256);info={u.buffer,u.offset,padded};}
+    if(allowed&&epoch==g_descriptor_input_epoch&&generation==g_immutable_upload_generation&&!written_ranges_present())
+        *hint={source,bytes,padded,epoch,generation,info};
+    else if(hint)hint->epoch=0;
+    return info;
+}
+
 // The sets being built: scratch kept from draw to draw (three vectors, one of them ~130 KB, were allocated per draw).
 struct SetWrite {  // one write of a set, as the set cache compares it
     uint32_t binding = 0, type = 0;
@@ -339,6 +498,8 @@ struct SetWrite {  // one write of a set, as the set cache compares it
 };
 struct Descriptors {
     VkDescriptorSet sets[4] = {};
+    bool reused_buffer_sets = false; // only sets 0/1; textures and storage images always rebuild
+    bool buffer_scratch_fallback = false;
     std::vector<VkWriteDescriptorSet> writes;
     std::vector<uint8_t> set_index;  // the set of each write (its dstSet is filled when the set is known)
     std::vector<VkDescriptorBufferInfo> buffers;
@@ -389,6 +550,86 @@ uint64_t handle_bits(H h) {
     return v;
 }
 
+// Read-only sets 0/1 can be reused before constructing all their writes. Resolve
+// every source anew and keep the exact same upload invalidation/submit lifetime.
+PreparedBufferBindings g_prepared_buffers;
+PreparedBufferScope prepared_buffer_scope(VkCommandBuffer cb,const ProgramLayout& layout){
+    PreparedBufferScope scope;
+    scope.memory=nx::nvn::prepared_upload_epoch();scope.submit=g_set_generation;scope.mark=t_replay_mark;
+    scope.resources=current_epoch();scope.program=g_state.program;scope.layout=reinterpret_cast<uintptr_t>(&layout);
+    scope.command_buffer=handle_bits(cb);scope.dynamic=layout.dynamic;
+    scope.revision=g_buffer_bindings_revision;
+    scope.set_layouts={handle_bits(layout.sets[0]),handle_bits(layout.sets[1])};
+    float w=g_state.has_viewport?float(g_state.viewport[2]):1280.0f,h=g_state.has_viewport?float(g_state.viewport[3]):720.0f;
+    std::memcpy(&scope.width,&w,4);std::memcpy(&scope.height,&h,4);
+    return scope;
+}
+bool begin_prepared_buffers(VkCommandBuffer cb,const std::vector<const ShaderInfo*>& shaders,const ProgramLayout& layout){
+    static const bool enabled=[](){const char* e=std::getenv("NX_BUFFER_BINDING_REUSE");return !(e&&e[0]=='0');}();
+    static const bool no_dedup=std::getenv("NX_NO_DEDUP")!=nullptr;
+    static const bool probes=std::getenv("NX_UBO_DUMP")||std::getenv("NX_WPROBE");
+    auto reject=[](){g_prepared_buffers.reject();return false;};
+    if(!enabled||no_dedup||probes||!set_cache_on()||!t_replay_mark||draw_slow(~0u)||written_ranges_present()||
+       layout.bindings.buffers.empty()||layout.bindings.buffers.size()>PreparedBufferBindings::limit||
+       !layout.bindings.storage_buffers.empty()||!layout.bindings.images.empty())return reject();
+    if(!g_prepared_buffers.admit(g_buffer_bindings_revision,reinterpret_cast<uintptr_t>(&layout)))return false;
+    for(const ShaderInfo* shader:shaders)
+        if(!shader||(shader->stage!=ShaderStage::Vertex&&shader->stage!=ShaderStage::Fragment))return reject();
+    const auto scope=prepared_buffer_scope(cb,layout);
+    g_prepared_buffers.begin(scope);
+    for(auto [shader,binding]:layout.bindings.buffers){
+        if(!shader||!binding||binding->set>1||binding->count!=1||
+           (shader->stage!=ShaderStage::Vertex&&shader->stage!=ShaderStage::Fragment))return reject();
+        const auto& b=*binding;const int stage=api_stage(shader->stage);
+        const uint8_t* address=nullptr;uint64_t bytes=0,minimum=16;
+        switch(b.nvn.source){
+            case NvnSource::SupportBuffer:
+                // Viewport bits and revision identify this immutable host input.
+                // The original builder rejects publication on scratch fallback.
+                address=reinterpret_cast<const uint8_t*>(uintptr_t(1));bytes=sizeof(SupportBuffer);break;
+            case NvnSource::ConstantData:
+                address=shader->constants.data();bytes=shader->constants.size();break;
+            case NvnSource::UniformBlock:
+            case NvnSource::UniformAsStorage:{
+                if(b.nvn.index<0||b.nvn.index>=18)return reject();
+                const auto& range=g_state.uniforms[stage][b.nvn.index];
+                address=range.address?guest_bytes(range.address):nullptr;bytes=std::min<uint64_t>(range.size,0x10000);
+                const bool indexed=b.set==0&&b.binding<64&&(dynamic_uniform_bindings(shader)>>b.binding&1);
+                minimum=indexed?0x10000:0x1000;break;
+            }
+            case NvnSource::DriverConstants:
+                // The revision changes whenever any storage binding changes.
+                address=reinterpret_cast<const uint8_t*>(uintptr_t(1));bytes=minimum=0x1000;break;
+            default:return reject();
+        }
+        // Null/unmapped inputs and host scratch fallbacks take the original path.
+        if(!address||!bytes)return reject();
+        if(!g_prepared_buffers.add({reinterpret_cast<uintptr_t>(shader),reinterpret_cast<uintptr_t>(address),bytes,minimum,
+            uint32_t(b.set),uint32_t(b.binding),uint32_t(b.type),uint32_t(b.nvn.source)}))return false;
+    }
+    if(!(scope==prepared_buffer_scope(cb,layout)))return reject();
+    const bool candidate=g_prepared_buffers.probe();
+    // Research mode always executes the builder, then checks actual final sets
+    // and dynamic offsets. No texture/layout processing or Vulkan bind is skipped.
+    if(!candidate||descriptor_input_validation_on())return false;
+    const auto& output=g_prepared_buffers.outputs();
+    auto& d=g_sets;d.reused_buffer_sets=true;d.dynamic=output.dynamic;
+    for(size_t k=0;k<2;++k)std::memcpy(&d.sets[k],&output.sets[k],sizeof d.sets[k]);
+    for(uint64_t bits=output.dynamic;bits;bits&=bits-1){const unsigned k=unsigned(__builtin_ctzll(bits));d.dynamic_offset[k]=output.offsets[k];}
+    return true;
+}
+void finish_prepared_buffers(VkCommandBuffer cb,const ProgramLayout& layout){
+    if(!g_prepared_buffers.pending())return;
+    if(g_sets.buffer_scratch_fallback){g_prepared_buffers.reject();return;}
+    if(g_sets.reused_buffer_sets){g_prepared_buffers.finish_reuse(prepared_buffer_scope(cb,layout));return;}
+    PreparedBufferOutputs output;
+    output.sets={handle_bits(g_sets.sets[0]),handle_bits(g_sets.sets[1])};output.dynamic=g_sets.dynamic;
+    for(uint64_t bits=output.dynamic;bits;bits&=bits-1){const unsigned k=unsigned(__builtin_ctzll(bits));output.offsets[k]=g_sets.dynamic_offset[k];}
+    const auto before=g_prepared_buffers.mismatches;
+    if(!g_prepared_buffers.finish(output,prepared_buffer_scope(cb,layout),descriptor_input_validation_on())&&before<8)
+        log("nvn: prepared buffer binding mismatch; full builder retained, snapshot rejected");
+}
+
 // d.sets from the cache or newly made, the writes of the cached ones dropped and the rest pointed at their new sets.
 void resolve_sets(const ProgramLayout& layout) {
     CpuReplayScope detail_scope(CpuReplayStage::DescriptorResolve);
@@ -421,6 +662,7 @@ void resolve_sets(const ProgramLayout& layout) {
         d.key[next[k]++] = e;
     }
     for (uint32_t k = 0; k < 4; k++) {
+        if(k<2&&d.reused_buffer_sets)continue;
         const uint64_t h = hash[k];
         d.sets[k] = VK_NULL_HANDLE;
         if (!count[k]) continue;
@@ -472,12 +714,49 @@ void texture_for(uint64_t handle, uint64_t& texture, SamplerInfo& sampler, ViewI
 // declares anything in (usually two of the four) are neither allocated nor bound.
 void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shaders, const ProgramLayout& layout) {
     CpuReplayScope cpu_scope(CpuReplayStage::Descriptors);
+    const bool validate_inputs=descriptor_input_validation_on();
+    // Disengaged in normal play: do not clear/copy a multi-KiB key per draw.
+    std::optional<DescriptorMemoInputs> memo_storage;
+    bool memo_allowed=false,memo_candidate=false;
+    uint32_t memo_fallbacks=0;
+    uint64_t memo_upload_before=0;
+    if(validate_inputs){
+        memo_upload_before=upload_bytes_used();
+        auto& memo_inputs=memo_storage.emplace();
+        memo_allowed=t_replay_mark&&layout.bindings.buffers.size()>0&&layout.bindings.buffers.size()<=DescriptorMemoOutputs::limit&&
+            layout.bindings.storage_buffers.empty()&&layout.bindings.images.empty()&&!written_ranges_present()&&
+            !draw_slow(~0u)&&!std::getenv("NX_UBO_DUMP")&&!std::getenv("NX_WPROBE");
+        for(const ShaderInfo* shader:shaders){
+            if(!shader||(shader->stage!=ShaderStage::Vertex&&shader->stage!=ShaderStage::Fragment)){memo_allowed=false;break;}
+            memo_inputs.shaders[shader->stage==ShaderStage::Vertex?0:1]=reinterpret_cast<uintptr_t>(shader);
+        }
+        for(auto [shader,binding]:layout.bindings.buffers){
+            (void)shader;
+            if(!binding||binding->set>1||binding->count!=1){memo_allowed=false;break;}
+            const auto source=binding->nvn.source;
+            if(source!=NvnSource::SupportBuffer&&source!=NvnSource::ConstantData&&source!=NvnSource::UniformBlock&&
+               source!=NvnSource::UniformAsStorage&&source!=NvnSource::DriverConstants){memo_allowed=false;break;}
+        }
+        if(memo_allowed){
+            memo_inputs.memory_epoch=g_descriptor_input_epoch;memo_inputs.submit_generation=g_set_generation;
+            memo_inputs.replay_mark=t_replay_mark;memo_inputs.resource_epoch=current_epoch();memo_inputs.program=g_state.program;
+            memo_inputs.layout=reinterpret_cast<uintptr_t>(&layout);memo_inputs.dynamic=layout.dynamic;
+            memo_inputs.buffers=uint32_t(layout.bindings.buffers.size());
+            float w=g_state.has_viewport?float(g_state.viewport[2]):1280.0f,h=g_state.has_viewport?float(g_state.viewport[3]):720.0f;
+            std::memcpy(&memo_inputs.viewport_w,&w,4);std::memcpy(&memo_inputs.viewport_h,&h,4);
+            size_t index=0;for(const auto& stage:g_state.uniforms)for(const auto& range:stage){memo_inputs.uniforms[index++]=range.address;memo_inputs.uniforms[index++]=range.size;}
+            index=0;for(const auto& stage:g_state.storage)for(const auto& range:stage){memo_inputs.storage[index++]=range.address;memo_inputs.storage[index++]=range.size;}
+        }
+        memo_candidate=descriptor_input_memo().candidate(memo_inputs,memo_allowed);
+    }
     Descriptors& d = g_sets;
     if (draw_slow(kSlowScratch))
         d = Descriptors{};
     else
         d.writes.clear(), d.set_index.clear(), d.buffers.clear(), d.images.clear(), d.tex_writes.clear();
     d.dynamic = 0;
+    d.reused_buffer_sets = false;
+    d.buffer_scratch_fallback = false;
     const bool every_set = draw_slow(kSlowEmptySets), shared = !draw_slow(kSlowUploads), cached = set_cache_on();
     for (int k = 0; k < 4; k++) d.sets[k] = every_set ? descriptor_set(layout.sets[k]) : VK_NULL_HANDLE;
     auto set_of = [&](uint32_t k) {  // with the set cache, made (or found) in bind_sets
@@ -491,6 +770,7 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
     auto& images = d.images;
     buffers.reserve(1024), images.reserve(1024), writes.reserve(2048);  // pointers into them are kept
     d.tex_writes.reserve(256);
+    const bool reuse_buffers=begin_prepared_buffers(cb,shaders,layout);
     float vw = g_state.has_viewport ? float(g_state.viewport[2]) : 1280.0f;
     float vh = g_state.has_viewport ? float(g_state.viewport[3]) : 720.0f;
     SupportBuffer sb;  // built when a binding gets a copy of its own
@@ -498,9 +778,12 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
     auto support = [&]() -> VkDescriptorBufferInfo {
         const SupportBuffer* block = shared ? support_block(vw, vh) : nullptr;
         if (block) {
-            Upload u = dedup_upload(reinterpret_cast<const uint8_t*>(block), sizeof sb, sizeof sb, 256);
-            return {u.buffer, u.offset, sizeof sb};
+            if(immutable_upload_hints_on())return immutable_upload_of(cb,reinterpret_cast<const uint8_t*>(block),sizeof sb,sizeof sb,g_support_last,false);
+            const Upload u=dedup_upload(reinterpret_cast<const uint8_t*>(block),sizeof sb,sizeof sb,256);
+            return {u.buffer,u.offset,sizeof sb};
         }
+        d.buffer_scratch_fallback=true;
+        if(validate_inputs)memo_fallbacks|=1; // actual support cache fallback
         if (!sb_built) {
             sb = support_buffer_defaults();
             support_buffer_set_viewport(sb, vw, vh);
@@ -525,13 +808,17 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
         if (storage(s, b, api_stage(s->stage), p, size) && p && size && !written_separate())
             written_bind(cb, p, size, std::max<uint64_t>((size + 15) & ~15ull, 0x10000));
     }
-    for (auto [s, binding] : layout.bindings.buffers) {
+    if(!reuse_buffers)for (auto [s, binding] : layout.bindings.buffers) {
         int st = api_stage(s->stage);
         const DescriptorBinding& b = *binding;
         VkDescriptorBufferInfo info{};
         switch (b.nvn.source) {
             case NvnSource::SupportBuffer: info = support(); break;
-            case NvnSource::ConstantData: info = buffer_of(cb, s->constants.data(), s->constants.size()); break;
+            case NvnSource::ConstantData:
+                if(immutable_upload_hints_on()&&shared&&(s->stage==ShaderStage::Vertex||s->stage==ShaderStage::Fragment))
+                    info=immutable_upload_of(cb,s->constants.data(),s->constants.size(),std::max<uint64_t>((s->constants.size()+15)&~15ull,16),kSupportBlocks+kBlocks+st,true);
+                else info=buffer_of(cb,s->constants.data(),s->constants.size());
+                break;
             case NvnSource::UniformBlock:
             case NvnSource::UniformAsStorage: {
                 const Range& r = b.nvn.index >= 0 && b.nvn.index < 18 ? g_state.uniforms[st][b.nvn.index] : Range{};
@@ -658,7 +945,7 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
                         }
                     }
                 }
-                info = buffer_of(cb, p, p ? std::min<uint64_t>(r.size, 0x10000) : 0, indexed ? 0x10000 : 0x1000);
+                info = uniform_buffer_of(cb, p, p ? std::min<uint64_t>(r.size, 0x10000) : 0, indexed ? 0x10000 : 0x1000,st,b.nvn.index);
                 break;
             }
             case NvnSource::StorageBuffer: {
@@ -668,15 +955,17 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
                 if (!written && s->stage != ShaderStage::Compute && written_overlaps(p, size)) written_count_bind();
                 // At least 64 KB: Metal does not bound-check, and a shader writing past a small or missing
                 // buffer overwrote the next data in the upload buffer (garbage everywhere after a compute).
-                info = buffer_of(cb, p, size, 0x10000, written);
+                info = storage_buffer_of(cb,shaders,b,p,size,written);
                 break;
             }
             case NvnSource::DriverConstants: {
                 if (const uint8_t* block = shared ? constants_block(s->stage, st) : nullptr) {
-                    Upload u = dedup_upload(block, 0x1000, 0x1000, 256);
-                    info = {u.buffer, u.offset, 0x1000};
+                    if(immutable_upload_hints_on())info=immutable_upload_of(cb,block,0x1000,0x1000,kSupportBlocks+g_constants_last[s->stage==ShaderStage::Fragment],false);
+                    else{const Upload u=dedup_upload(block,0x1000,0x1000,256);info={u.buffer,u.offset,0x1000};}
                     break;
                 }
+                d.buffer_scratch_fallback=true;
+                if(validate_inputs)memo_fallbacks|=2; // actual constants cache fallback
                 auto c0 = driver_constants(s->stage, st);
                 info = buffer_of(cb, c0.data(), c0.size(), 16, false, false);
                 break;
@@ -696,6 +985,42 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
         w.descriptorType = type;
         w.pBufferInfo = &buffers.back();
         writes.push_back(w);
+    }
+    if(validate_inputs&&memo_allowed){
+        const auto& memo_inputs=*memo_storage;
+        DescriptorMemoOutputs outputs{};outputs.count=uint32_t(buffers.size());outputs.dynamic=d.dynamic;
+        if(buffers.size()<=outputs.limit&&writes.size()==buffers.size()){
+            for(size_t k=0;k<buffers.size();++k){const auto& buffer=buffers[k];const auto& write=writes[k];
+                auto& output=outputs.buffers[k];output.buffer=handle_bits(buffer.buffer);output.offset=buffer.offset;output.range=buffer.range;
+                output.set=d.set_index[k];output.binding=write.dstBinding;output.type=uint32_t(write.descriptorType);
+                output.dynamic_offset=output.set==0&&output.binding<64&&(d.dynamic>>output.binding&1)?d.dynamic_offset[output.binding]:0;
+            }
+        }else outputs.count=uint32_t(outputs.limit+1);
+        const uint64_t after=g_descriptor_input_epoch;
+        if(current_epoch()!=memo_inputs.resource_epoch)outputs.count=uint32_t(outputs.limit+1);
+        auto& memo=descriptor_input_memo();
+        if(memo_candidate&&memo.mismatches<8&&after==memo_inputs.memory_epoch&&outputs.count==memo_inputs.buffers&&outputs.count<=outputs.limit){
+            const auto* previous=memo.previous_outputs();
+            if(previous&&!(*previous==outputs)){
+                size_t first=0;
+                while(first<std::min(previous->count,outputs.count)&&previous->buffers[first]==outputs.buffers[first])++first;
+                log("descriptor input mismatch detail: frame %llu mark %llu submit %llu program %llx first %zu count %u->%u dynamic %llx->%llx; scratch_fallback_bits %u (support=1 constants=2), blocks %zu/%zu constants %zu/%zu upload_bytes %llu->%llu no_dedup %u; original paths retained",
+                    (unsigned long long)nx::g_frame.load(),(unsigned long long)memo_inputs.replay_mark,(unsigned long long)memo_inputs.submit_generation,
+                    (unsigned long long)memo_inputs.program,first,previous->count,outputs.count,(unsigned long long)previous->dynamic,(unsigned long long)outputs.dynamic,
+                    memo_fallbacks,g_support_used,kSupportBlocks,g_constants_used,kBlocks,(unsigned long long)memo_upload_before,(unsigned long long)upload_bytes_used(),unsigned(std::getenv("NX_NO_DEDUP")!=nullptr));
+                if(first<previous->count&&first<outputs.count){
+                    const auto& old=previous->buffers[first];const auto& now=outputs.buffers[first];
+                    const auto [shader,binding]=layout.bindings.buffers[first];
+                    log("descriptor input mismatch tuple: fields %x (buffer=1 offset=2 range=4 set=8 binding=10 type=20 dynamic_offset=40); shader %s source %u index %d; old [%llx,%llu,%llu,%u,%u,%u,%u] new [%llx,%llu,%llu,%u,%u,%u,%u]",
+                        descriptor_buffer_difference(old,now),shader->hash.c_str(),unsigned(binding->nvn.source),binding->nvn.index,
+                        (unsigned long long)old.buffer,(unsigned long long)old.offset,(unsigned long long)old.range,old.set,old.binding,old.type,old.dynamic_offset,
+                        (unsigned long long)now.buffer,(unsigned long long)now.offset,(unsigned long long)now.range,now.set,now.binding,now.type,now.dynamic_offset);
+                }
+            }
+        }
+        const uint64_t old_mismatches=memo.mismatches;
+        memo.observe(memo_inputs,outputs,memo_candidate,after);
+        if(memo.mismatches!=old_mismatches)++g_memo_mismatch_fallbacks[memo_fallbacks&3];
     }
     const DrawTextures& t = g_textures;
     for (size_t k = 0; k < t.bindings.size(); k++) {
@@ -777,6 +1102,7 @@ void bind_sets(VkCommandBuffer cb, VkPipelineBindPoint point, const ProgramLayou
     for (Descriptors::TexWrite& tw : d.tex_writes)
         if (tw.image && tw.info) tw.info->imageLayout = tw.image->layout;
     if (set_cache_on()) resolve_sets(layout);
+    finish_prepared_buffers(cb,layout);
     if (!d.writes.empty()) {
         CpuReplayScope detail_update(CpuReplayStage::DescriptorUpdate);
         p_vkUpdateDescriptorSets(vk_device(), uint32_t(d.writes.size()), d.writes.data(), 0, nullptr);
@@ -840,7 +1166,9 @@ uint32_t gather_textures(const ProgramLayout& layout) {
         uint64_t texture = 0;
         // A pool entry naming a texture that no longer exists samples the dummy, like no texture: it ended the
         // render pass at every draw (~1.4M times in a run, docs/nvn/DEBUG.md #34).
-        HandleSlot* slot = handle_slot(handle);
+        HandleSlot** hint=b->nvn.source==NvnSource::SamplerBinding&&b->nvn.index>=0&&b->nvn.index<32?
+            &g_bound_handle_slots[st][b->nvn.index]:nullptr;
+        HandleSlot* slot = handle_slot(handle,hint);
         if (slot) {
             if (slot->object) texture = slot->texture, slot->object->last_sampled = submit_ns;
             r.sampler = slot->sampler, r.view = slot->view;
@@ -931,13 +1259,116 @@ bool draw_inputs_shared(VkCommandBuffer cb, const ShaderInfo* vs, bool indexed, 
 }
 
 void sets_begin_submit() {
+    immutable_upload_hints_reset();
+    g_prepared_buffers.invalidate();
+    // Explicitly forget even if a caller changes submit setup ordering later.
+    for(auto& stage:g_uniform_upload_hints)for(auto& hint:stage)hint.epoch=0;
+    for(auto& stage:g_uniform_upload_alternates)for(auto& slot:stage)for(auto& hint:slot)hint.epoch=0;
+    if(descriptor_input_validation_on())descriptor_input_memo().invalidate();
     handles_reset();
     g_set_generation++, g_set_used = 0, g_set_arena.clear();
     g_support_used = g_constants_used = 0;
+    g_support_last=kSupportBlocks;
     g_constants_last[0] = g_constants_last[1] = kBlocks;
 }
 
+void descriptor_input_validation_log(){
+    if(!descriptor_input_validation_on())return;
+    const auto& memo=descriptor_input_memo();static uint64_t previous=0;
+    if(memo.attempts==previous)return;previous=memo.attempts;
+    log("descriptor input validation: %llu attempts, %llu eligible, %llu candidates, %llu equal, %llu mismatches, %llu unstable; %zu KiB fixed snapshots; current buffer/texture paths always execute",
+        (unsigned long long)memo.attempts,(unsigned long long)memo.eligible,(unsigned long long)memo.candidates,
+        (unsigned long long)memo.matches,(unsigned long long)memo.mismatches,(unsigned long long)memo.unstable,sizeof memo/1024);
+    log("descriptor input support cache: %llu requests, %llu last-hit, %llu scratch fallbacks, high-water %zu/%zu; mismatch scratch categories none %llu support %llu constants %llu both %llu (cumulative)",
+        (unsigned long long)g_support_requests,(unsigned long long)g_support_hot_hits,(unsigned long long)g_support_fallbacks,g_support_high_water,kSupportBlocks,
+        (unsigned long long)g_memo_mismatch_fallbacks[0],(unsigned long long)g_memo_mismatch_fallbacks[1],(unsigned long long)g_memo_mismatch_fallbacks[2],(unsigned long long)g_memo_mismatch_fallbacks[3]);
+}
+
+void lookup_hint_log(){
+    history_position_lookup_log();
+    nx::nvn::command_snapshot_cache_log();
+    if(nx::nvn::prepared_upload_lifetime_on())log("nvn: prepared upload lifetime: source-write/ring epoch; all source, binding, shader, resource, command-buffer, scratch and GPU-writer exclusions retained");
+    upload_lookup_log();
+    if(nx::nvn::uniform_cache_lifetime_on())log("nvn: uniform upload lifetime: dedicated upload epoch; source-write, GPU-written overlap, ring-reset and submit guards retained");
+    written_range_fastpath_log();
+    if(buffer_range_fastpath_on())log("nvn: uniform range hints: %llu existing-slice hits while disjoint GPU-written ranges were present",(unsigned long long)g_uniform_range_hint_hits);
+    log("nvn: immutable upload hints: %llu existing-slice hits, %llu original prepares; %zu bytes fixed; host scratch excluded",
+        (unsigned long long)g_immutable_upload_hits,(unsigned long long)g_immutable_upload_misses,sizeof g_immutable_upload_hints);
+    const auto& prepared=g_prepared_buffers;
+    log("nvn: prepared buffer bindings: %llu candidates / %llu probes, %llu stores, %llu ineligible, %llu unstable, %llu validated, %llu mismatches; %zu bytes fixed; texture/layout paths unchanged",
+        (unsigned long long)prepared.hits,(unsigned long long)prepared.probes,(unsigned long long)prepared.stores,
+        (unsigned long long)prepared.ineligible,(unsigned long long)prepared.unstable,(unsigned long long)prepared.checks,
+        (unsigned long long)prepared.mismatches,sizeof prepared);
+    log("nvn: uniform upload hints: %llu existing-slice hits, %llu original prepares; %zu bytes fixed; GPU-written ranges excluded",
+        (unsigned long long)g_uniform_hint_hits,(unsigned long long)g_uniform_hint_misses,sizeof g_uniform_upload_hints);
+    if(uniform_alternates_on())log("nvn: uniform alternate slices: %llu secondary hits; %zu additional fixed bytes; source, padding, overlap and lifetime guards retained",
+        (unsigned long long)g_uniform_alternate_hits,sizeof g_uniform_upload_alternates+sizeof g_uniform_upload_next);
+    if(compact_uniform_alignment())log("nvn: compact uniforms: %llu requests, %llu smaller ranges; %llu requested bytes -> %llu descriptor-bound bytes (not actual copied bytes); original read/upload and GPU-writer paths retained",
+        (unsigned long long)g_compact_uniform_requests,(unsigned long long)g_compact_uniform_reduced,(unsigned long long)g_compact_uniform_requested_bytes,(unsigned long long)g_compact_uniform_bound_bytes);
+    if(compact_storage_reads_on())log("nvn: compact storage reads: %llu requests, %llu admitted; %llu legacy -> %llu descriptor-bound bytes (not actual copied bytes); programs with unknown/any storage writes and writable bindings retain original padding",
+        (unsigned long long)g_compact_storage_requests,(unsigned long long)g_compact_storage_admitted,(unsigned long long)g_compact_storage_old_bytes,(unsigned long long)g_compact_storage_new_bytes);
+    log("nvn: texture binding hints: %llu existing-slot hits; %zu bytes fixed; readiness/layout paths unchanged",
+        (unsigned long long)g_handle_hint_hits,sizeof g_bound_handle_slots);
+    if(parallel_upload_prepare_on()){
+        const auto& p=g_parallel_upload_counters;
+        log("nvn: parallel upload preparation: %llu fresh copies, %llu parallel jobs, %.2f MiB prepared in parallel jobs, %llu workers, %zu KiB threshold; busy %llu unavailable %llu; all jobs complete before return",
+            (unsigned long long)p.calls.load(),(unsigned long long)p.parallel.load(),double(p.parallel_bytes.load())/(1<<20),
+            (unsigned long long)p.workers.load(),parallel_upload_minimum()/1024,(unsigned long long)p.busy.load(),(unsigned long long)p.unavailable.load());
+        log("nvn: upload copy size inventory (<=64K, <=256K, <=1M, <=4M, >4M): %llu/%llu/%llu/%llu/%llu calls, %.2f/%.2f/%.2f/%.2f/%.2f MiB prepared; not bus traffic",
+            (unsigned long long)p.sizes[0].load(),(unsigned long long)p.sizes[1].load(),(unsigned long long)p.sizes[2].load(),(unsigned long long)p.sizes[3].load(),(unsigned long long)p.sizes[4].load(),
+            double(p.bytes[0].load())/(1<<20),double(p.bytes[1].load())/(1<<20),double(p.bytes[2].load())/(1<<20),double(p.bytes[3].load())/(1<<20),double(p.bytes[4].load())/(1<<20));
+    }
+}
+
+#ifdef NX_PIPELINE_PREPARATION_FIXTURE
+bool prepared_upload_fixture(VkCommandBuffer cb,VkBuffer output,uint64_t offset,VkPipelineLayout pipeline,const VkDescriptorSetLayout* sets){
+    const uint64_t saved_mark=t_replay_mark;t_replay_mark=1;
+    sets_begin_submit();dedup_reset();
+    ShaderInfo shader;shader.stage=ShaderStage::Vertex;shader.masks_known=true;shader.constants.resize(253);
+    for(size_t n=0;n<shader.constants.size();++n)shader.constants[n]=uint8_t(n*19+7);
+    DescriptorBinding binding;binding.set=0;binding.binding=0;binding.count=1;binding.type=DescriptorType::UniformBuffer;binding.nvn.source=NvnSource::ConstantData;
+    ProgramLayout layout;layout.layout=pipeline;for(unsigned n=0;n<4;++n)layout.sets[n]=sets[n];
+    layout.bindings.buffers={{&shader,&binding}};
+    std::vector<const ShaderInfo*> stages{&shader};VkDescriptorBufferInfo original{};
+    for(unsigned n=0;n<3;++n){build_sets(cb,stages,layout);if(!g_sets.buffers.empty())original=g_sets.buffers[0];bind_sets(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,layout);}
+    if(!original.buffer||original.range!=256)return false;
+    const auto previous_set=g_sets.sets[0];const auto previous_hits=g_prepared_buffers.hits,previous_checks=g_prepared_buffers.checks;
+    for(unsigned n=0;n<64;++n){
+        descriptor_input_barrier();build_sets(cb,stages,layout);bind_sets(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,layout);
+        if(g_sets.sets[0]!=previous_set)return false;
+        if(g_sets.reused_buffer_sets!=(prepared_upload_lifetime_on()&&!descriptor_input_validation_on()))return false;
+    }
+    if(g_prepared_buffers.hits-previous_hits!=(prepared_upload_lifetime_on()?64u:0u)||g_prepared_buffers.mismatches)return false;
+    if(prepared_upload_lifetime_on()&&descriptor_input_validation_on()&&g_prepared_buffers.checks-previous_checks!=64)return false;
+    VkBufferCopy old_copy{original.offset,offset,256};p_vkCmdCopyBuffer(cb,original.buffer,output,1,&old_copy);
+    shader.constants[3]^=0x9a;dedup_invalidate(shader.constants.data(),shader.constants.size());
+    build_sets(cb,stages,layout);if(g_sets.reused_buffer_sets||g_sets.buffers.empty())return false;
+    const auto changed=g_sets.buffers[0];bind_sets(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,layout);
+    if(changed.offset==original.offset||changed.range!=256)return false;
+    VkBufferCopy new_copy{changed.offset,offset+256,256};p_vkCmdCopyBuffer(cb,changed.buffer,output,1,&new_copy);
+    g_prepared_buffers.invalidate();t_replay_mark=saved_mark;
+    log("PASS native prepared upload: lifetime %u, validation %u; same descriptor sets across 64 list boundaries, actual binds/updates retained, source update rebuilds original bytes",unsigned(prepared_upload_lifetime_on()),unsigned(descriptor_input_validation_on()));
+    return true;
+}
+VkDescriptorBufferInfo uniform_range_fixture_of(VkCommandBuffer cb,const uint8_t* p,uint64_t size,uint64_t minimum){return uniform_buffer_of(cb,p,size,minimum,1,3);}
+VkDescriptorBufferInfo storage_read_fixture_of(VkCommandBuffer cb,const uint8_t* p,uint64_t size,unsigned policy){
+    ShaderInfo vertex,fragment;vertex.stage=ShaderStage::Vertex;fragment.stage=ShaderStage::Fragment;vertex.masks_known=fragment.masks_known=true;
+    if(policy==1)fragment.written_storage=1; // another stage writes, not just the selected binding
+    if(policy==2)fragment.masks_known=false;
+    DescriptorBinding binding;binding.set=1;binding.binding=3;binding.count=1;binding.type=DescriptorType::StorageBuffer;binding.nvn.index=0;
+    std::vector<const ShaderInfo*> shaders{&vertex,&fragment};return storage_buffer_of(cb,shaders,binding,p,size,policy==3);
+}
+uint64_t uniform_range_fixture_hits(){return g_uniform_range_hint_hits;}
+uint64_t uniform_fixture_hits(){return g_uniform_hint_hits;}
+#endif
+
 void sets_log() {
+    if((g_uniform_hint_hits||g_uniform_hint_misses)&&std::getenv("NX_RENDER_STATS"))log("nvn: uniform upload hints: %llu existing-slice hits, %llu original prepares; %zu bytes fixed",
+        (unsigned long long)g_uniform_hint_hits,(unsigned long long)g_uniform_hint_misses,sizeof g_uniform_upload_hints);
+    g_uniform_hint_hits=g_uniform_hint_misses=0;
+    if(g_handle_hint_hits&&std::getenv("NX_RENDER_STATS"))log("nvn: texture binding hints: %llu existing-slot hits; %zu bytes fixed",
+        (unsigned long long)g_handle_hint_hits,sizeof g_bound_handle_slots);
+    g_handle_hint_hits=0;
     if (g_handle_hits + g_handle_misses + g_sets_skipped)
         log("nvn: texture handles: %llu from the submit's cache, %llu looked up; %llu empty descriptor sets skipped",
             (unsigned long long)g_handle_hits, (unsigned long long)g_handle_misses, (unsigned long long)g_sets_skipped);

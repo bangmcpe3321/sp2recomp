@@ -16,6 +16,7 @@
 #include "nvn_draw_state.h"
 #include "nvn_stats.h"
 #include "platform.h"
+#include "buffer_range_fastpath.h"
 
 namespace nx::nvn::replay {
 
@@ -35,6 +36,8 @@ struct Region {
 using Regions = std::map<const uint8_t*, Region>;
 using It = Regions::iterator;
 Regions g_regions;
+UploadRangeFilter g_written_filter;
+uint64_t g_written_filter_queries=0,g_written_filter_negatives=0,g_written_exact_queries=0;
 bool g_read = false;  // a copy was bound for reading since the last write_after_read
 uint64_t g_binds = 0;  // written_bind calls, ever (nvn_frames.cpp: did a dispatch write storage after the split)
 uint64_t g_shared = 0, g_merged = 0, g_composed = 0, g_indirect = 0;  // for written_log
@@ -115,6 +118,8 @@ bool written_separate() {
     return on;
 }
 
+bool written_ranges_present(){return !g_regions.empty();}
+
 uint64_t written_bind_count() { return g_binds; }
 void written_count_bind() { g_binds++; }
 
@@ -148,11 +153,16 @@ Upload written_bind(VkCommandBuffer cb, const uint8_t* p, uint64_t size, uint64_
     }
     dedup_invalidate(lo, n);  // copies of these bytes made earlier in the submit are not what later work reads
     It it = g_regions.emplace(lo, r).first;
+    if(buffer_range_fastpath_on())g_written_filter.add(reinterpret_cast<uintptr_t>(lo),n);
     return at(it, off);
 }
 
 bool written_read(VkCommandBuffer cb, const uint8_t* p, uint64_t size, uint64_t padded, uint64_t align, Upload& out) {
     if (!p || !size || g_regions.empty() || written_separate()) return false;
+    if(buffer_range_fastpath_on()){
+        ++g_written_filter_queries;
+        if(!g_written_filter.may_overlap(reinterpret_cast<uintptr_t>(p),size)){++g_written_filter_negatives;return false;}
+    }
     std::vector<It> regions = overlapping(p, size);
     if (regions.empty()) return false;
     if (It it = containing(p, size, padded, align, regions); it != g_regions.end()) {
@@ -178,6 +188,12 @@ Upload read_upload(VkCommandBuffer cb, const uint8_t* p, uint64_t size, uint64_t
 }
 
 bool written_overlaps(const uint8_t* p, uint64_t size) {
+    if(buffer_range_fastpath_on()){
+        if(!p||!size||g_regions.empty())return false;
+        ++g_written_filter_queries;
+        if(!g_written_filter.may_overlap(reinterpret_cast<uintptr_t>(p),size)){++g_written_filter_negatives;return false;}
+        ++g_written_exact_queries;return written_range_overlaps(g_regions,p,size);
+    }
     return p && size && !g_regions.empty() && !overlapping(p, size).empty();
 }
 
@@ -460,10 +476,16 @@ std::vector<WriteBack> written_take() {
     v.reserve(g_regions.size());
     for (auto& [p, r] : g_regions) v.push_back({r.up.ptr, const_cast<uint8_t*>(p), r.size, r.before});
     g_regions.clear();
+    if(buffer_range_fastpath_on())g_written_filter.reset();
     return v;
 }
 
-void written_reset() { g_regions.clear(), g_read = false; }
+void written_reset() { g_regions.clear(), g_read = false; if(buffer_range_fastpath_on())g_written_filter.reset(); }
+
+void written_range_fastpath_log(){
+    if(buffer_range_fastpath_on())log("nvn: buffer range fast path: %llu queries, %llu proven-disjoint filter answers, %llu exact overlap queries; %zu bytes fixed; GPU-written reads retain original composition",
+        (unsigned long long)g_written_filter_queries,(unsigned long long)g_written_filter_negatives,(unsigned long long)g_written_exact_queries,sizeof g_written_filter);
+}
 
 void written_log() {
     if (g_shared + g_merged + g_composed + g_indirect)

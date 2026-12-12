@@ -68,6 +68,7 @@ VkDevice vk_device();
 bool vk_depth_clip_control();
 // The core features the device was created with (all the GPU has): depthClamp, depthBiasClamp, depthBounds, ...
 const VkPhysicalDeviceFeatures& vk_features();
+uint64_t compact_uniform_alignment(); // 0 unless robustness2 was enabled and queried bounds are safe
 // Fast-linking GPL was advertised AND its feature enabled on this device.
 bool vk_graphics_pipeline_libraries();
 VkPhysicalDevice vk_physical();
@@ -77,6 +78,8 @@ uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags want);
 
 // The image behind an NVN texture (guest NVNtexture*), made on first use.
 GpuImage* image_of(uint64_t texture);
+// Metadata-only observation under GPU lock; never resolve, restore or retain an image.
+const GpuImage* inspect_cached_image(uint64_t texture);
 // GPU lock held. Spill only before recording a submit; restore before returning
 // any image to a caller. Contents are preserved, never expired solely on age.
 void maintain_image_residency();
@@ -150,6 +153,8 @@ uint64_t upload_bytes_used();
 Upload staging_alloc(uint64_t size);
 // nvn_pipeline_cache.cpp: the on-disk pipeline cache, and the cost of what the replay creates (logged per window).
 VkPipelineCache pipeline_cache();
+bool pipeline_cache_loaded();
+bool pipeline_cache_persisted();
 void pipeline_cache_save();
 void note_pipeline_created(uint64_t ns);
 void note_astc_decoded(uint64_t ns);
@@ -197,6 +202,7 @@ VkSemaphore frame_acquire_semaphore();
 VkSemaphore frame_rendered_semaphore(uint32_t image);
 void frame_submit(VkSemaphore wait, VkSemaphore signal, std::vector<WriteBack> write_backs, bool wait_done);
 void frame_wait_all();
+void synchronous_chunks_log(); // Lifetime counters only; no waits or Vulkan calls.
 uint64_t frame_upload_used();
 uint64_t frame_ring_size();  // the slots' upload ring (0: synchronous submits, no ring)
 uint64_t frame_completed();  // the serial of the last retired submit (for free_retired_images)
@@ -227,6 +233,9 @@ std::shared_ptr<GpuImage> reuse_image(const Texture& t);  // images of textures 
 void release_image_memory(VkDeviceMemory memory); // PATCH-IMAGE-MEMORY-CACHE
 void discard_image_memory(VkDeviceMemory memory); // remove allocator metadata and free, never cache
 VkResult allocate_image_memory(const VkMemoryAllocateInfo& info, VkDeviceMemory* memory);
+uint64_t image_allocation_bytes(VkDeviceMemory memory,uint64_t fallback);
+void image_reuse_log();
+void staging_reuse_log();
 void retire_image(std::shared_ptr<GpuImage> image);  // after all submits that may reference it, including this one
 
 // nvn_debug.cpp: NX_DUMP_FRAMES, the presented texture read back (recorded into the present's command buffer, written

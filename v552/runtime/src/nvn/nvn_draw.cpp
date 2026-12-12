@@ -19,6 +19,7 @@
 #include "nvn_draw_state.h"
 #include "nvn_stats.h"
 #include "platform.h"
+#include "temporal_input_inventory.h"
 
 namespace nx::nvn {
 
@@ -33,6 +34,31 @@ namespace replay {
 
 State g_state;
 Stats g_stats;
+
+// Observe existing descriptors only: no image_of(), readbacks, barriers or
+// retained image owners. A float RG target is a candidate, never proven velocity.
+void audit_temporal_inputs(const Targets& targets,const ShaderInfo* vs,const ShaderInfo* fs){
+    if(!temporal_audit_path()||!temporal_audit_sample_frame(g_frame.load()))return;
+    TemporalInputKey base{};base.color=targets.colors[0];base.depth=targets.depth;
+    base.vs=temporal_shader_hash(vs?vs->hash.c_str():nullptr);base.fs=temporal_shader_hash(fs?fs->hash.c_str():nullptr);
+    base.viewport_w=uint32_t(std::max(0,g_state.viewport[2]));base.viewport_h=uint32_t(std::max(0,g_state.viewport[3]));
+    base.depth_state=(g_state.depth.depth_test?1u:0u)|(g_state.depth.depth_write?2u:0u);
+    auto observe=[&](uint64_t texture,uint32_t role,uint32_t slot,uint32_t mip,uint32_t layer,uint32_t view_format){
+        auto* descriptor=get<Texture>(texture);if(!descriptor)return;
+        auto key=base;key.texture=texture;key.role=role;key.slot=slot;key.mip=mip;key.layer=layer;key.view_format=view_format;
+        key.width=descriptor->width;key.height=descriptor->height;key.nvn_format=descriptor->format;
+        // Non-owning inspection under the existing graphics lock.
+        if(const auto* image=inspect_cached_image(texture)){
+            key.native=1;key.vk_format=uint32_t(image->format);key.aspect=image->aspect;key.native_w=image->width;key.native_h=image->height;
+            if(image->aspect&VK_IMAGE_ASPECT_DEPTH_BIT)key.hint=1;
+            else if(image->format==VK_FORMAT_R16G16_SFLOAT||image->format==VK_FORMAT_R32G32_SFLOAT)key.hint=2;
+        }
+        temporal_input_inventory().observe(key,g_frame.load(),g_stats.done);
+    };
+    for(uint32_t k=0;k<targets.color_count&&k<8;++k)observe(targets.colors[k],0,k,targets.views.level[k],targets.views.layer[k],targets.views.format[k]);
+    if(targets.depth)observe(targets.depth,1,8,targets.views.level[8],targets.views.layer[8],targets.views.format[8]);
+    for(uint32_t k=0;k<g_textures.resolved.size();++k){const auto& r=g_textures.resolved[k];observe(r.texture,2,k,r.view.base_level,r.view.min_layer,r.view.format);}
+}
 
 const uint8_t* guest_bytes(uint64_t gpu) {
     CpuReplayScope detail_scope(CpuReplayStage::GpuAddressLookup);
@@ -969,6 +995,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
         for (const ResolvedTexture& r : g_textures.resolved) debug_dump_add(r.texture);
         g_dump_request = ++g_dump_draws;
     }
+    audit_temporal_inputs(t,vs,fs);
     trace_draw(t, mode, indexed, c, vs, fs, g_textures.bindings, g_textures.handles);
     return true;
 }

@@ -385,6 +385,7 @@ struct SamplerSlot {
 };
 void note_sampler_change(uint64_t pool, uint32_t id, const SamplerSlot& before);  // objects_lock held exclusively
 bool sampler_entry_at(uint64_t pool, uint32_t id, uint64_t mark, SamplerSlot& out);
+void history_position_lookup_log();
 
 // NVNformat -> VkFormat, and whether it is color (0), depth (1), stencil (2) or both (3) (nvn_format.cpp).
 VkFormat vk_format(uint32_t format);

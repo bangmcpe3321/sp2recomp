@@ -1,6 +1,7 @@
 #include <nx/yaz0_guard.h>
 #include <nx/runtime.h>
 #include "platform.h"
+#include "slow_load_scope.h"
 
 #include <algorithm>
 #include <array>
@@ -507,6 +508,7 @@ void yaz0_note_asset(uint64_t safe_string_ptr, uint64_t src, uint32_t src_size) 
 
 Yaz0CallContext yaz0_enter(CPU& c) {
     Yaz0CallContext ctx{};
+    SlowLoadScope load_scope(SlowLoadKind::Yaz0Snapshot,ctx.asset_path,uint32_t(c.x[3]));
     ctx.dst = c.x[0];
     ctx.dst_cap = uint32_t(c.x[1]);
     ctx.src = c.x[2];
@@ -595,6 +597,7 @@ void yaz0_report_header_error(const Yaz0CallContext& ctx, int32_t code) {
 }
 
 void yaz0_guarded_decode(CPU& c, const Yaz0CallContext& ctx, Fn decode_fn) {
+    SlowLoadScope load_scope(SlowLoadKind::Yaz0Decode,ctx.asset_path,ctx.src_size);
     FsReadRecord fs_rec{};
     const bool has_fs = fs_lookup_read(ctx.src, fs_rec);
     if (ctx.staged.size() != ctx.src_size) {

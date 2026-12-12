@@ -1,3 +1,4 @@
+#include "module_variant_cache.h" // NX_PREPARED_MODULE_INCLUDE
 #include "cpu_replay_profile.h"
 #include "pipeline_lru.h"
 #include "nvn_shader_input_key.h"
@@ -19,6 +20,7 @@
 
 #include "nvn_pipeline.h"
 #include "nvn_pipeline_key.h"
+#include "pipeline_preparation.h"
 #include "pipeline_key_memo.h"
 #include "nvn_pipeline_library.h"
 #include "nvn_draw_state.h"  // PATCH-STUDIO-SIG: replay::DrawTextures / g_textures / g_state
@@ -208,7 +210,7 @@ VkShaderModule module_of(const ShaderInfo* s, const uint8_t* kinds = nullptr, ui
     if (kinds && !off && canonical_inputs) {
         static std::map<const ShaderInfo*, uint16_t> locations;
         auto found = locations.find(s);
-        if (found == locations.end()) found = locations.emplace(s, integer_input_locations(s->spirv)).first;
+        if (found == locations.end()) found = locations.emplace(s, integer_input_locations(shader_words(s))).first;
         for (uint32_t n = 0; n < 16; ++n)
             if (!(found->second >> n & 1)) k[n] = 0;
     }
@@ -219,15 +221,28 @@ VkShaderModule module_of(const ShaderInfo* s, const uint8_t* kinds = nullptr, ui
         // NX_SHADER_STATS: the per-draw-variant cost (a patched copy of the whole SPIR-V module and its VkShaderModule).
         const bool stats_on = host_stats_on();
         const uint64_t stats_t0 = stats_on ? plat::monotonic_ns() : 0;
+        // NX_PREPARED_MODULE_WORDS_BEGIN
+        ModuleBuildTiming module_timing;
         bool is_patched = false;
+        std::vector<uint32_t> code;
+        const bool prepared=module_variant_read(s,k,unwritten,o,code,is_patched);
+        std::vector<uint32_t> expected;
+        bool expected_int=false;
+        if(prepared&&module_variants_verify()){expected=code;expected_int=is_patched;}
+        if(!prepared||module_variants_verify()) {
         const uint8_t* int_kinds = k != std::string(16, '\0') ? reinterpret_cast<const uint8_t*>(k.data()) : nullptr;
-        std::vector<uint32_t> code = patched_spirv(s, int_kinds, unwritten, &is_patched);
+        code = patched_spirv(s, int_kinds, unwritten, &is_patched);
         if (o != std::string(16, '\0')) {
             std::vector<uint32_t> integer_outputs;
             if (patch_int_outputs(code, reinterpret_cast<const uint8_t*>(o.data()), integer_outputs))
                 code.swap(integer_outputs);
         }
         if (s->stage == ShaderStage::Vertex) clip_z_module(s, code);  // NX_CLIP_Z_PATCH (nvn_spirv_clip.cpp)
+            module_variant_record(s,k,unwritten,o,code,is_patched);
+            if(prepared&&(expected!=code||expected_int!=is_patched))throw std::runtime_error("prepared module variant differs from original transformations");
+        }
+        // NX_PREPARED_MODULE_WORDS_END
+        module_timing.native(); // NX_MODULE_TIMING_ONLY
         VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         ci.codeSize = code.size() * 4;
         ci.pCode = code.data();
@@ -235,6 +250,7 @@ VkShaderModule module_of(const ShaderInfo* s, const uint8_t* kinds = nullptr, ui
         if (p_vkCreateShaderModule(vk_device(), &ci, nullptr, &created) != VK_SUCCESS)
             log("nvn/vk: shader %s rejected", s->hash.c_str());
         else g_shader_modules.publish(entry, created);
+        module_timing.finish(code.size()*4); // NX_MODULE_TIMING_ONLY
         if (m && pipeline_feedback_on()) // PATCH-PIPELINE-CREATION-FEEDBACK
             g_feedback_module_code[m] = hash_bytes(reinterpret_cast<const unsigned char*>(code.data()), code.size()*sizeof(uint32_t));
         static int logged = 0;
@@ -1093,6 +1109,7 @@ VkPipeline graphics_pipeline(const PipelineKey& key, const ProgramLayout& layout
     });
     if (evicted && evicted%500==0)
         log("nvn/vk: pipeline cache at its cap (%zu): %llu evicted, %zu live",cap,(unsigned long long)evicted,cache.size());
+    if(p)pipeline_recipe_record(key,layout);
     return p;
 }
 

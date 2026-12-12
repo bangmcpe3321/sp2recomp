@@ -13,6 +13,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+// NX_SHADER_STORAGE_BEGIN
+#include "packed_shader_words.h"
+// NX_SHADER_STORAGE_END
 
 #ifndef NX_SHADERS_STANDALONE
 #include <memory>
@@ -22,10 +25,16 @@
 #include <thread>
 
 #include <nx/runtime.h>
+// NX_SHADER_PACK_INCLUDE_BEGIN
+#include "shader_cache_pack.h"
+// NX_SHADER_PACK_INCLUDE_END
 
 #include "nvn_shader_compile.h"
 #include "nvn_stats.h"
 #include "platform.h"
+// NX_SLOW_LOAD_DIAGNOSTIC_BEGIN
+#include "slow_load_scope.h"
+// NX_SLOW_LOAD_DIAGNOSTIC_END
 #include "recomp_paths.h"
 #include "vk_bridge.h"
 #endif
@@ -234,6 +243,40 @@ static_assert(uint32_t(DescriptorType::Sampler) == VK_DESCRIPTOR_TYPE_SAMPLER &&
               "DescriptorType mirrors VkDescriptorType");
 
 uint64_t dynamic_uniform_bindings(const ShaderInfo* s);  // nvn_spirv_patch.cpp
+// NX_SHADER_STORAGE_BEGIN
+struct ShaderStorage {
+    std::mutex lock;
+    std::unordered_map<const ShaderInfo*,std::shared_ptr<PackedShaderWords>> entries;
+    uint64_t original=0,resident=0;
+};
+// Same lifetime as the immutable shader records, including worker shutdown.
+static ShaderStorage& shader_storage(){static auto* value=new ShaderStorage;return *value;}
+static void retain_shader_code(ShaderInfo& shader){
+#ifdef _WIN32
+    static const bool enabled=[] {const char* e=std::getenv("NX_SHADER_COMPACT");return !e||e[0]!='0';}();
+    if(!enabled)return;
+    try {
+        auto packed=std::make_shared<PackedShaderWords>();auto& storage=shader_storage();
+        std::lock_guard guard(storage.lock);
+        auto [it,inserted]=storage.entries.emplace(&shader,packed);
+        if(!inserted)return;
+        if(!packed->pack(shader.spirv)){storage.entries.erase(it);return;}
+        storage.original+=packed->original_bytes();storage.resident+=packed->resident_bytes();
+        if(storage.entries.size()==1||storage.entries.size()%1024==0)
+            log("nvn: CPU shader storage: %zu compressed, %llu KiB retained from %llu KiB original",storage.entries.size(),(unsigned long long)(storage.resident>>10),(unsigned long long)(storage.original>>10));
+    }catch(const std::bad_alloc&){/* Keep the original if storage metadata cannot be allocated. */}
+#endif
+}
+std::vector<uint32_t> shader_words(const ShaderInfo* shader){
+    std::shared_ptr<const PackedShaderWords> packed;
+    auto& storage=shader_storage();
+    {std::lock_guard guard(storage.lock);auto it=storage.entries.find(shader);if(it!=storage.entries.end())packed=it->second;}
+    if(!packed)return shader->spirv;
+    std::vector<uint32_t> result;
+    if(!packed->restore(result))nx::fatal("nvn: compressed CPU shader backing failed integrity check: %s",shader->hash.c_str());
+    return result;
+}
+// NX_SHADER_STORAGE_END
 uint64_t written_storage_bindings(const ShaderInfo* s);
 
 namespace {
@@ -292,6 +335,9 @@ struct Cache {
             info->dynamic_uniforms = dynamic_uniform_bindings(info.get());
             info->written_storage = written_storage_bindings(info.get());
             info->masks_known = true;
+// NX_SHADER_STORAGE_BEGIN
+            retain_shader_code(*info);
+// NX_SHADER_STORAGE_END
             {
                 std::lock_guard guard(lock);
                 auto& slot = by_hash.at(job.hash);
@@ -344,6 +390,20 @@ const ShaderInfo* shader_by_hash(const std::string& hash) {
 }
 
 uint64_t shader_generation() { return cache().generation.load(std::memory_order_acquire); }
+// NX_MEMORY_REPORT_BEGIN
+void shader_memory_report() {
+    auto& k=cache();std::unique_lock lock(k.lock,std::try_to_lock);
+    if(!lock.owns_lock()){log("memory owners: shaders busy; sample skipped");return;}
+    uint64_t spirv=0,constants=0;
+    auto add=[&](const auto& info){if(info){spirv+=info->spirv.capacity()*sizeof(uint32_t);constants+=info->constants.capacity();}};
+    for(const auto& [hash,info]:k.by_hash)add(info);
+    for(const auto& info:k.retired)add(info);
+    log("memory owners: shader SPIR-V %llu KiB, constants %llu KiB, %zu current, %zu retired; excludes reflection, translation jobs and driver modules",
+        (unsigned long long)(spirv>>10),(unsigned long long)(constants>>10),k.by_hash.size(),k.retired.size());
+    auto& storage=shader_storage();std::unique_lock packed_lock(storage.lock,std::try_to_lock);
+    if(packed_lock.owns_lock())log("memory owners: compressed CPU SPIR-V %llu KiB (original %llu KiB)",(unsigned long long)(storage.resident>>10),(unsigned long long)(storage.original>>10));
+}
+// NX_MEMORY_REPORT_END
 
 
 const ShaderInfo* shader_for(uint64_t code_host, uint64_t control) {
@@ -383,6 +443,9 @@ const ShaderInfo* shader_for(uint64_t code_host, uint64_t control) {
     Cache& k = cache();
     std::lock_guard lk(k.lock);
     if (auto it = k.by_hash.find(hash); it != k.by_hash.end()) return it->second.get();
+// NX_SLOW_LOAD_DIAGNOSTIC_BEGIN
+    nx::SlowLoadScope load_scope(nx::SlowLoadKind::Shader,hash.c_str(),c.code_size);
+// NX_SLOW_LOAD_DIAGNOSTIC_END
     // NX_SHADER_STATS: the first use of a hash is the only time the runtime reads and reflects it; a stall here blocks
     // the submit that needed it, and the frame loop with it.
     const bool stats_on = host_stats_on();
@@ -405,9 +468,12 @@ const ShaderInfo* shader_for(uint64_t code_host, uint64_t control) {
     std::unique_ptr<ShaderInfo>& slot = k.by_hash[hash];
     std::string bytes;
     std::string runtime_resources;
-    bool loaded = read_whole(dir + hash + ".spv", bytes);
-    const bool runtime_bundle = !loaded && read_compiled_shader(hash, bytes, runtime_resources);
+// NX_SHADER_PACK_READ_BEGIN
+    const bool packed_bundle = read_packed_shader(hash, bytes, runtime_resources);
+    bool loaded = packed_bundle || read_whole(dir + hash + ".spv", bytes);
+    const bool runtime_bundle = packed_bundle || (!loaded && read_compiled_shader(hash, bytes, runtime_resources));
     loaded = loaded || runtime_bundle;
+// NX_SHADER_PACK_READ_END
     if (!loaded || bytes.size() % 4 || bytes.empty()) {
         // The offline inventory (results.tsv) did not cover this stage: record it AND which stage it is, so the
         // replay can skip that stage instead of walking off the end of a program's shader list (a null ShaderInfo
@@ -474,6 +540,9 @@ const ShaderInfo* shader_for(uint64_t code_host, uint64_t control) {
     info->dynamic_uniforms = dynamic_uniform_bindings(info.get());
     info->written_storage = written_storage_bindings(info.get());
     info->masks_known = true;
+// NX_SHADER_STORAGE_BEGIN
+    retain_shader_code(*info);
+// NX_SHADER_STORAGE_END
     slot = std::move(info);
     stats_done();
     return slot.get();

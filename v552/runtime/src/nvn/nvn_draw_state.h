@@ -103,9 +103,15 @@ namespace nx::nvn::replay {
 Upload dedup_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t align);
 void dedup_reset();                                     // at each submit
 void dedup_invalidate(const uint8_t* p, uint64_t size);  // guest bytes written during the replay
+void dedup_cpu_invalidate(const uint8_t* p,uint64_t size); // completed CPU write, caller excludes GPU-written overlap
 void dedup_log();
+void upload_lookup_log();
 // nvn_written.cpp: compute results within a submit (docs/nvn/GLITCH-PLAN.md G5), one copy per written guest range.
 bool written_separate();  // NX_COMPUTE_SEPARATE=1: a copy per binding, as before
+bool written_ranges_present(); // conservative exclusion for validation and uniform upload hints
+void written_range_fastpath_log(); // close-time counters only
+void descriptor_input_validation_log(); // validation counters; no descriptor construction skipped
+void lookup_hint_log(); // bounded counters on normal close; no resource reads
 // A dispatch's storage binding it writes: the range's copy (made, reused or merged), kAlign aligned.
 Upload written_bind(VkCommandBuffer cb, const uint8_t* p, uint64_t size, uint64_t padded);
 // Bytes read by later work: the written copy when [p, p + size) meets one (may end the render pass), else false.

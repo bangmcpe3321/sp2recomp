@@ -14,6 +14,8 @@
 #include <vector>
 
 #include "nvn_vk.h"
+#include "present_geometry.h"
+#include "display_settings.h"
 #include "platform.h"
 
 namespace nx::nvn {
@@ -211,22 +213,15 @@ struct Pass {
     VkFramebuffer inter_fb = VK_NULL_HANDLE;
     uint32_t inter_w = 0, inter_h = 0;
     bool fsr_logged = false;
+    bool fsr_attempted = false;
 } g;
 
 bool fsr_on() {
-    static const bool on = [] {
-        const char* e = std::getenv("NX_FSR");
-        return e && e[0] == '1';
-    }();
-    return on;
+    return nx::display::settings().fsr.load(std::memory_order_relaxed);
 }
 
 float fsr_sharpness() {  // stops of sharpening: 0 the most, 2 none (FSR's own default is 0.2)
-    static const float v = [] {
-        const char* e = std::getenv("NX_FSR_SHARP");
-        return e ? std::max(0.0f, std::min(2.0f, float(std::atof(e)))) : 0.2f;
-    }();
-    return v;
+    return float(nx::display::settings().sharpness.load(std::memory_order_relaxed))/100.0f;
 }
 
 // The intermediate image for a picture of w x h pixels on the target, made again when the size changes.
@@ -401,7 +396,10 @@ bool make_pipeline(VkFormat format) {
     if (p_vkCreatePipelineLayout(d, &pli, nullptr, &g.layout) != VK_SUCCESS) return false;
 
     VkResult ok = build_pipeline(g.render_pass, kFragment, sizeof kFragment, &g.pipeline) ? VK_SUCCESS : VK_ERROR_UNKNOWN;
-    if (ok == VK_SUCCESS && fsr_on() && !make_fsr()) log("nvn/vk: FSR unavailable: plain scaling");
+    if (ok == VK_SUCCESS && fsr_on()) {
+        g.fsr_attempted=true;
+        if(!make_fsr())log("nvn/vk: FSR unavailable: plain scaling");
+    }
     g.format = format;
     return ok == VK_SUCCESS;
 }
@@ -436,6 +434,7 @@ bool present_pass_targets(VkFormat format, const std::vector<VkImage>& images, V
         if (g.rcas) p_vkDestroyPipeline(d, g.rcas, nullptr);
         if (g.easu_pass) p_vkDestroyRenderPass(d, g.easu_pass, nullptr);
         g.easu = g.rcas = VK_NULL_HANDLE, g.easu_pass = VK_NULL_HANDLE;
+        g.fsr_attempted=false;
     }
     if (!g.pipeline && !make_pipeline(format)) {
         log("nvn/vk: present pass unavailable: frames are blitted");
@@ -465,6 +464,10 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
     if (!g.pipeline || index >= g.framebuffers.size() || !src.view || src.levels != 1 || src.layers != 1 ||
         src.view_type != VK_IMAGE_VIEW_TYPE_2D || !(src.aspect & VK_IMAGE_ASPECT_COLOR_BIT))
         return false;
+    if(fsr_on()&&!g.fsr_attempted){
+        g.fsr_attempted=true;
+        if(!make_fsr())log("nvn/vk: live FSR unavailable: plain scaling");
+    }
     transition(cb, src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     // The set and the circles' uniform data come from this submit's slot (descriptor pool and upload ring, reset when
     // the slot is retired): nothing a frame still in flight reads is written. Per swapchain image they were not safe
@@ -499,7 +502,8 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
     p.crop[2] = cw / float(src.width), p.crop[3] = ch / float(src.height);
     bool sideways = r == 1 || r == 3;
     float tw = float(sideways ? g.extent.height : g.extent.width), th = float(sideways ? g.extent.width : g.extent.height);
-    float scale = std::min(tw / cw, th / ch), bw = cw * scale / tw, bh = ch * scale / th;
+    const auto fitted=fit_present(uint32_t(tw),uint32_t(th),presentation_aspect(uint32_t(cw),uint32_t(ch)));
+    float bw=float(fitted.width)/tw,bh=float(fitted.height)/th;
     p.box[0] = (1 - bw) / 2, p.box[1] = (1 - bh) / 2, p.box[2] = bw, p.box[3] = bh;
     // The touch controls (platform_android_input.cpp), in upright uv; none elsewhere.
     plat::OverlayShape shapes[kOverlayMax];
@@ -512,7 +516,7 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
     // FSR 1: upscale the shown part into `inter` (the picture's size on the target), then sharpen it in the main pass.
     uint32_t out_w = uint32_t(bw * tw + 0.5f), out_h = uint32_t(bh * th + 0.5f);
     VkDescriptorSet rcas_set = VK_NULL_HANDLE;
-    if (g.easu && g.rcas && r == 0 && out_w > cw * 1.01f && out_h > ch * 1.01f && fsr_inter(out_w, out_h)) {
+    if (fsr_on() && g.easu && g.rcas && r == 0 && out_w > cw * 1.01f && out_h > ch * 1.01f && fsr_inter(out_w, out_h)) {
         if (!g.fsr_logged)
             log("nvn/vk: FSR 1: %.0fx%.0f -> %ux%u (sharpness %.2f stops)", cw, ch, out_w, out_h, fsr_sharpness()),
                 g.fsr_logged = true;

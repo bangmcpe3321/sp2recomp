@@ -43,6 +43,8 @@
 
 #include "nvn_vk.h"
 #include "platform.h"
+#include "resource_stall_profile.h"
+#include "retired_staging_pool.h"
 
 namespace nx::nvn {
 
@@ -99,6 +101,7 @@ struct Stats {
     uint64_t submits = 0, splits = 0, waited_first = 0, waited_whole = 0, throttled = 0, first_ns = 0, replay_ns = 0;
     uint64_t chunks = 0;
 } g_stats;
+struct SyncChunkStats {uint64_t submits=0,chunked=0,chunks=0,first_ns=0;} g_sync_chunk_stats;
 // A command pool per slot, reset whole when the slot is taken again (PHASE3.md C2): resetting each part's command
 // buffer was 6-9% of the replay thread on Adreno (it frees the driver's per-pass objects). NX_CB_RESET=1: as before.
 bool g_slot_pools = false;
@@ -121,7 +124,19 @@ uint64_t g_ring_size = 0, g_head = 0, g_tail = 0, g_begin = 0;
 // image was never freed.
 std::mutex g_grave_lock;
 std::vector<std::pair<uint64_t, std::shared_ptr<GpuImage>>> g_grave;
-std::vector<std::tuple<uint64_t, VkBuffer, VkDeviceMemory>> g_staging;  // staging_alloc's, freed like the grave's
+std::vector<RetiredStagingBuffer> g_staging; // pending buffers, never reused before completion
+RetiredStagingPool g_staging_pool;
+bool staging_reuse_on(){static const bool on=[](){const char* e=std::getenv("NX_STAGING_REUSE");return e&&e[0]=='1';}();return on;}
+void destroy_staging(RetiredStagingBuffer r){
+    if(r.mapped)p_vkUnmapMemory(vk_device(),r.memory);
+    p_vkDestroyBuffer(vk_device(),r.buffer,nullptr);p_vkFreeMemory(vk_device(),r.memory,nullptr);
+}
+void staging_reuse_log_impl(){
+    log("resource reuse: staging %s, %llu hits / %llu misses, %llu retired, %llu evicted, %llu KiB idle in %zu buffers (32 MiB / 16 buffer caps)",staging_reuse_on()?"on":"off",(unsigned long long)g_staging_pool.hits,(unsigned long long)g_staging_pool.misses,(unsigned long long)g_staging_pool.retired,(unsigned long long)g_staging_pool.evicted,(unsigned long long)(g_staging_pool.bytes()>>10),g_staging_pool.count());
+}
+#ifdef NX_PIPELINE_PREPARATION_FIXTURE
+void staging_reuse_fixture_cleanup_impl(){g_staging_pool.drain(destroy_staging);}
+#endif
 
 // GPU-written images of destroyed textures, kept a few submits for a new texture over the same memory with the same
 // shape. Wonder re-creates ~180 NVNtexture objects per frame over the same render-target memory: each got a new
@@ -310,6 +325,10 @@ int env_int(const char* name) {
 // Ends the part being recorded (and its render pass; pending clears stay pending, as they are not tied to a command
 // buffer: the next pass on their targets takes them as load operations), queues it, and begins the next one.
 VkCommandBuffer next_part(Slot& s) {
+    if(s.replay&&synchronous_chunks()){
+        if(!s.part){++g_sync_chunk_stats.chunked;g_sync_chunk_stats.first_ns+=plat::monotonic_ns()-s.begin_ns;}
+        ++g_sync_chunk_stats.chunks;
+    }
     pass_end_only(s.cbs[s.part], 0);
     gpu_busy_part_end(uint32_t(&s - g_slots), s.part, s.cbs[s.part]);
     if (s.ok && submit_part(s.cbs[s.part], s.fences[s.part], VK_NULL_HANDLE, VK_NULL_HANDLE)) s.queued |= 1u << s.part;
@@ -324,6 +343,11 @@ VkCommandBuffer next_part(Slot& s) {
 
 }  // namespace
 
+void staging_reuse_log(){staging_reuse_log_impl();}
+#ifdef NX_PIPELINE_PREPARATION_FIXTURE
+void staging_reuse_fixture_cleanup(){staging_reuse_fixture_cleanup_impl();}
+uint64_t sync_chunk_fixture_count(){return g_stats.chunks;}
+#endif
 // On by default on macOS only (course 1-1 headless: ~50 -> ~59 fps there; DEBUG.md #61): MoltenVK encodes Metal inside
 // vkQueueSubmit, which is what the overlap hides. With native drivers (Windows, NVIDIA) the synchronous path played
 // at 58 fps against 40 and had none of the exploded meshes the pipelined one shows in course 1-1 (DEBUG-2 #76).
@@ -492,6 +516,7 @@ VkSemaphore frame_rendered_semaphore(uint32_t image) {
 void frame_submit(VkSemaphore wait, VkSemaphore signal, std::vector<WriteBack> write_backs, bool wait_done) {
     if (!g_current) return;
     Slot& s = *g_current;
+    if(s.replay&&synchronous_chunks())++g_sync_chunk_stats.submits;
     g_current = nullptr;
     if (pipelined() && s.replay) {
         g_stats.submits++;
@@ -558,6 +583,13 @@ void frame_submit(VkSemaphore wait, VkSemaphore signal, std::vector<WriteBack> w
 void frame_wait_all() {
     retire_through(g_submitted);
     for (uint32_t k = 0; k < g_slot_count; k++) janitor_wait(g_slots[k].reset_done);
+}
+
+void synchronous_chunks_log(){
+    if(!synchronous_chunks())return;
+    const auto& s=g_sync_chunk_stats;
+    log("nvn/vk: synchronous chunks: %llu replay submits, %llu chunked, %llu parts queued early; first chunk %.3f ms into chunked replay on average; complete submit waited before return",
+        (unsigned long long)s.submits,(unsigned long long)s.chunked,(unsigned long long)s.chunks,s.chunked?double(s.first_ns)/double(s.chunked)/1e6:0.0);
 }
 
 uint64_t frame_upload_used() { return g_head - g_begin; }
@@ -654,7 +686,33 @@ bool gpu_wait(uint64_t serial) {
     return true;
 }
 
+void release_bulk_image_memory(VkDeviceMemory);
+size_t retirement_idle_count();
+uint64_t retirement_idle_bytes();
+void trim_idle_image_memory();
+void command_memory_report();
+void shader_memory_report();
+void image_memory_report();
+void image_paging_memory_report();
+static void renderer_memory_report() {
+    static const bool enabled=[]{const char* e=std::getenv("NX_MEMORY_REPORT");return e&&e[0]=='1';}();
+    if(!enabled)return;
+    static uint64_t last=0;
+    const uint64_t now=plat::monotonic_ns();
+    if(last&&now-last<30'000'000'000ull)return;
+    last=now;
+    command_memory_report();shader_memory_report();image_memory_report();image_paging_memory_report();
+    log("memory owners: upload ring %llu KiB; sample took %.3f ms; categories are partial and must not be summed with process RAM",
+        (unsigned long long)(upload_capacity()>>10),double(plat::monotonic_ns()-now)/1e6);
+}
 void free_retired_images(uint64_t completed) {
+    static const bool detailed=[](){const char* p=std::getenv("NX_RETIRE_DETAIL");return p&&p[0]=='1';}();
+    const uint64_t started=detailed?plat::monotonic_ns():0;
+    uint64_t mark=started, times[9]{}, count=0, bytes=0;
+    auto lap=[&](int i){if(detailed){auto now=plat::monotonic_ns();times[i]+=now-mark;mark=now;}};
+    renderer_memory_report();
+    trim_idle_image_memory();
+    lap(0);
     std::vector<std::shared_ptr<GpuImage>> dead;
     {
         std::lock_guard lk(g_grave_lock);
@@ -689,21 +747,26 @@ void free_retired_images(uint64_t completed) {
                                           [&](const auto& e) { return e.first > completed; });
         for (auto it = done; it != g_grave.end(); ++it) dead.push_back(std::move(it->second));
         g_grave.erase(done, g_grave.end());
+    lap(1);
     }
-    std::vector<std::pair<VkBuffer, VkDeviceMemory>> staging;
+    std::vector<RetiredStagingBuffer> staging;
     {
         std::lock_guard lk(g_grave_lock);
         auto done = std::stable_partition(g_staging.begin(), g_staging.end(),
-                                          [&](const auto& e) { return std::get<0>(e) > completed; });
-        for (auto it = done; it != g_staging.end(); ++it) staging.push_back({std::get<1>(*it), std::get<2>(*it)});
+                                          [&](const auto& e) { return e.serial > completed; });
+        for (auto it = done; it != g_staging.end(); ++it) staging.push_back(*it);
         g_staging.erase(done, g_staging.end());
     }
-    for (auto& [b, m] : staging) p_vkDestroyBuffer(vk_device(), b, nullptr), p_vkFreeMemory(vk_device(), m, nullptr);
+    const uint64_t staging_now=plat::monotonic_ns();
+    g_staging_pool.trim(staging_now,10'000'000'000ull,destroy_staging);
+    for(auto r:staging)if(!staging_reuse_on()||!g_staging_pool.retire(r,completed,staging_now,destroy_staging))destroy_staging(r);
+    lap(2);
     // A shared image can be in `dead` once per texture that held it: it is free only when every remaining reference is
     // one of these entries (PATCH-GRAVE-SHARED).
     std::map<GpuImage*, uint32_t> held;
     for (auto& img : dead)
         if (img) held[img.get()]++;
+    lap(3);
     for (auto& img : dead) {
         if (!img) continue;
         auto h = held.find(img.get());
@@ -711,15 +774,32 @@ void free_retired_images(uint64_t completed) {
         if (img.use_count() > long(h->second)) continue;  // a live texture still shares it: freed with the last one
         held.erase(h);
         forget_image_backing(*img);
+        lap(4);
         if (!img->image) { img->disk_backing.reset(); continue; }
         forget_image_views(*img);
+        lap(5);
         if (img->view) p_vkDestroyImageView(vk_device(), img->view, nullptr);
+        lap(6);
         p_vkDestroyImage(vk_device(), img->image, nullptr);
-        if (img->memory) release_image_memory(img->memory); // PATCH-IMAGE-MEMORY-CACHE
+        lap(7);
+        if (img->memory) {
+            if (dead.size() >= 64) release_bulk_image_memory(img->memory);
+            else release_image_memory(img->memory);
+        }
+        lap(8); if(detailed){++count;bytes+=img->bytes;} // PATCH-IMAGE-MEMORY-CACHE
         // PATCH-MEMORY-ACCOUNTING
         g_image_live_bytes -= img->bytes, g_image_live_count--;
         image_stats_sub(img->nvn_format, img->bytes);  // PATCH-IMGSTATS
         img->image = VK_NULL_HANDLE, img->memory = VK_NULL_HANDLE, img->view = VK_NULL_HANDLE;
+    }
+    if(detailed) {
+        const auto entries=dead.size();
+        held.clear();dead.clear();
+        const auto elapsed=plat::monotonic_ns()-started;
+        if(elapsed>=2000000ull||count>=64)
+            log("retirement f=%llu entries=%zu destroyed=%llu KiB=%llu idle=%zu idleKiB=%llu total=%.3f trim=%.3f collect=%.3f staging=%.3f index=%.3f bookkeeping=%.3f views=%.3f mainView=%.3f image=%.3f memory=%.3f finish=%.3f ms",
+                (unsigned long long)nx::g_frame.load(),entries,(unsigned long long)count,(unsigned long long)(bytes>>10),retirement_idle_count(),(unsigned long long)(retirement_idle_bytes()>>10),elapsed/1e6,
+                times[0]/1e6,times[1]/1e6,times[2]/1e6,times[3]/1e6,times[4]/1e6,times[5]/1e6,times[6]/1e6,times[7]/1e6,times[8]/1e6,(elapsed-(mark-started))/1e6);
     }
 }
 
@@ -767,7 +847,13 @@ void release_reusable_images(uint64_t memory, uint64_t size) {
 // to RGBA8 staged 312 MB in one submit, wrapping over its own data before the GPU had copied it (DEBUG-2 #72). Freed
 // once the submit being recorded is retired (as images in the grave). Falls back to the ring if allocation fails.
 Upload staging_alloc(uint64_t size) {
+    ResourceWorkScope staging_work(ResourceWorkKind::StagingAllocate,0,0,0,0,size,true);
     g_staging_count++, g_staging_bytes += size;
+    if(staging_reuse_on())if(auto reused=g_staging_pool.take(size)){
+        reused->serial=g_submitted+1;
+        std::lock_guard lk(g_grave_lock);g_staging.push_back(*reused);
+        return {reused->buffer,0,reused->mapped};
+    }
     VkDevice d = vk_device();
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bi.size = size;
@@ -782,14 +868,19 @@ Upload staging_alloc(uint64_t size) {
         memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     VkDeviceMemory memory = VK_NULL_HANDLE;
     void* p = nullptr;
-    if (p_vkAllocateMemory(d, &ai, nullptr, &memory) != VK_SUCCESS || p_vkBindBufferMemory(d, buffer, memory, 0) ||
+    VkResult allocation=p_vkAllocateMemory(d,&ai,nullptr,&memory);
+    if(allocation!=VK_SUCCESS&&allocation!=VK_ERROR_DEVICE_LOST&&g_staging_pool.count()){
+        g_staging_pool.drain(destroy_staging);memory=VK_NULL_HANDLE;allocation=p_vkAllocateMemory(d,&ai,nullptr,&memory);
+    }
+    if(allocation!=VK_SUCCESS)memory=VK_NULL_HANDLE;
+    if (allocation != VK_SUCCESS || p_vkBindBufferMemory(d, buffer, memory, 0) ||
         p_vkMapMemory(d, memory, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS) {
         p_vkDestroyBuffer(d, buffer, nullptr);
         if (memory) p_vkFreeMemory(d, memory, nullptr);
         return upload_alloc(size, 16);
     }
     std::lock_guard lk(g_grave_lock);
-    g_staging.push_back({g_submitted + 1, buffer, memory});
+    g_staging.push_back({g_submitted+1,size,req.size,0,buffer,memory,static_cast<uint8_t*>(p)});
     return {buffer, 0, static_cast<uint8_t*>(p)};
 }
 

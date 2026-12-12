@@ -232,6 +232,9 @@ bool make_shader_info(const uint8_t* code, const uint8_t* control, std::vector<u
                       const std::string* resources, ShaderInfo& out, std::string* error = nullptr);
 
 const char* stage_name(ShaderStage s);
+// NX_SHADER_STORAGE_BEGIN
+std::vector<uint32_t> shader_words(const ShaderInfo* shader);
+// NX_SHADER_STORAGE_END
 const char* source_name(NvnSource s);
 // Caller has checked that program_start leaves at least four bytes in the code block.
 ShaderStage stage_of_header(uint64_t code_host, uint32_t program_start, bool verbose = false);

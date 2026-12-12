@@ -1,5 +1,87 @@
 # Changes
 
+## 1.0.6 — Unreleased
+
+- Reduce image cleanup pauses at stage exit by keeping more small idle
+  allocations within the existing 128 MiB limit and trimming excess gradually.
+
+- Reduce stage exit stalls by skipping scans of retained command lists when
+  no list can start inside the memory pool being released.
+
+- Reuse uploaded uniform data after byte-identical CPU updates. Keep the
+  original invalidation path for changed bytes, uncertain ranges and GPU writes.
+
+- Tighten upload invalidation scans using conservative source-page start bounds.
+  Keep exact erasure, source synchronization and fallback behavior. Retain the
+  64-KiB SSE2 streaming threshold; page-based uniform epochs remain excluded
+  after their same-build gameplay comparison showed no benefit.
+
+
+- Integrate the measured renderer candidate into the local Windows v1.0.6
+  helper: enable exact-bound streaming upload copies at 64 KiB alongside the
+  validated cache defaults. The same-build manual comparison recorded 54.9 vs
+  50.9 FPS in comparable-draw samples on the test PC; routes vary and sustained
+  60 FPS remains unmet. Keep GPU-generated draws, parallel copying, position
+  hints and other unproven shortcuts off. Preserve saved graphics/input choices
+  and prepared-shader compatibility. Downloadable release preparation is pending.
+
+- Make skipping the opening tutorial optional and Off by default. Back up the
+  actual portable save folder; if verification fails, disable skipping for that
+  launch and attempt normal startup instead of terminating.
+
+- Reuse already prepared read-only uniform upload slices within the existing
+  invalidation boundaries, and hint unchanged direct texture-handle bindings.
+  Keep GPU-written buffer handling and image readiness/transitions active.
+
+- Give the immutable viewport support-buffer cache its own 128-entry bound and
+  exact last-hit lookup. Preserve the 32-entry driver-constant cache and fresh-copy
+  overflow fallback; gameplay FPS impact still requires measurement.
+
+- Add opt-in descriptor-input validation for renderer research. Compare original
+  buffer outputs with bounded snapshots; keep all rendering work and default Off.
+
+- Use a bounded node allocator for the per-submit upload cache. Preserve snapshot
+  bytes and invalidation behavior; real FPS benefit remains unmeasured.
+
+- Fix temporal-inventory index churn and moved-descriptor metadata; sample one
+  frame per 120 and retain representative image uses. Leave diagnostics off for FPS tests.
+
+- Add an opt-in game-native handheld 720p profile, preserving coordinated
+  render/UI sizing and existing simulation timing. Native docked remains default.
+- Add a bounded, metadata-only temporal-input inventory for DLSS research;
+  DLSS, ray tracing and 120 FPS interpolation remain unimplemented.
+
+- Consolidate prepared shaders once into a read-only indexed cache, reducing
+  individual file opens during HDD loading while preserving cache compatibility,
+  validation, fallback and RAM limits. No gameplay timing improvement is yet measured.
+
+- Automatically capture mouse aim while focused; release for Alt-Tab, system
+  move/menu loops and the settings panel. Remove the F1 and right-button capture
+  shortcuts; F1 can be bound normally. Preserve native Pro gyro when mouse gyro is off.
+
+- Add optional Enhanced/Performance graphics presets and bounded renderer timing
+  recordings; preserve dynamic-resolution, aspect and prepared shader behavior.
+- Document that gameplay on AMD Radeon GPUs is untested.
+
+- Add Ctrl+F3 in-game session controls for FSR, sharpening, fullscreen and the
+  FPS/RAM display. Startup-only settings stay labeled as requiring a restart.
+
+- Preserve the selected game aspect ratio in fullscreen/windowed presentation.
+- Expose optional FSR 1 while retaining the game's original rendering dimensions.
+  Remove the incomplete fixed-resolution override that cropped the picture; saved
+  experimental resolution arguments are ignored without invalidating shaders.
+
+- Rename the integration helper to sp2recomp-helper.exe. Remove the legacy
+  launcher-window fallback; skipped Easy Setup exits with setup instructions.
+- Save actionable startup failures to startup-error.log and launch-progress.log.
+- Compress immutable CPU shader backing losslessly, restoring checked words
+  when needed without invalidating prepared disk shaders.
+- Release idle image allocations and paging scratch after ten seconds.
+- Add opt-in memory-owner measurements; sampling remains off by default.
+- Local compression gameplay reached a 6.09 GiB process peak and closed normally;
+  workloads differ, so this is not a controlled comparison or an 8 GB guarantee.
+- This version is in source review and remains unreleased.
+
 ## 1.0.5 — 2026-12-05
 
 - Add a saved game-language selection before Play, covering the 11 language

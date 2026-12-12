@@ -32,12 +32,20 @@ namespace Sp2Recomp.Launcher {
                 var settings=new Settings {GameDirectory=root,Executable="sp2-v552.exe"};
                 Assert(Game.FindBuild(root)=="sp2-v552.exe"&&Game.Validate(settings)==null,"Valid 5.5.2 defaults rejected");Development.VerifyImages(settings);
                 File.AppendAllText(main,"tamper");bool rejected=false;try{Development.VerifyImages(settings);}catch(IOException){rejected=true;}Assert(rejected,"Analysis mismatch accepted");File.WriteAllText(main,"main fixture");
-                foreach(var invalid in new[]{"", "-1","0,32","1,1","255","256","32,","1,2,3,4,5"," 32","112","114","122"})Assert(!InputOptions.Valid(invalid),"Invalid/reserved key accepted: "+invalid);
+                foreach(var invalid in new[]{"", "-1","0,32","1,1","255","256","32,","1,2,3,4,5"," 32","114","122"})Assert(!InputOptions.Valid(invalid),"Invalid/reserved key accepted: "+invalid);
+                Assert(InputOptions.Valid("112"),"F1 remains reserved after removing mouse lock");
                 InputOptions.Assign(settings,"B","71");InputOptions.Assign(settings,"ZR","4");InputOptions.Assign(settings,"STICK_R","86");InputOptions.Assign(settings,"DPAD_UP","84");
                 Assert(InputOptions.Codes(settings,"A")=="70"&&InputOptions.Codes(settings,"ZL")=="16,90","Runtime/UI defaults mismatch");
                 new LauncherWindow(true).VerifyInputsUi();
                 new LauncherWindow(true).VerifyUltrawideUi();
                 var visualLegacy = new Settings { GameDirectory=root, Executable="sp2-v552.exe" };
+                Assert(!visualLegacy.SkipTutorial&&Game.StartInfo(visualLegacy).EnvironmentVariables["NX_SKIP_TUTORIAL"]=="0","Tutorial skipping must default off");
+                foreach(bool skip in new[]{false,true}){
+                    settings.SkipTutorial=skip;string tutorial=Path.Combine(root,"tutorial-roundtrip.xml");Storage.Write(tutorial,settings);
+                    var copy=Storage.Read<Settings>(tutorial);
+                    Assert(copy.SkipTutorial==skip&&Game.StartInfo(copy).EnvironmentVariables["NX_SKIP_TUTORIAL"]==(skip?"1":"0"),"Tutorial setting roundtrip failed");
+                }
+                settings.SkipTutorial=false;
                 Assert(visualLegacy.Ultrawide == null && Game.StartInfo(visualLegacy).EnvironmentVariables["NX_SP2_ULTRAWIDE"] == "0", "Legacy ultrawide default changed");
                 foreach(bool enabled in new[]{false,true}) {
                     settings.Ultrawide=enabled;

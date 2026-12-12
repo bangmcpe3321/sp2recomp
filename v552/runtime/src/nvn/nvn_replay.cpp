@@ -8,6 +8,8 @@
 
 #include "nvn_draw_state.h"
 #include "nvn_vk.h"
+#include "descriptor_input_memo.h"
+#include "command_snapshot_cache.h"
 
 namespace nx::nvn {
 
@@ -19,9 +21,11 @@ namespace {
 // of a handle in a submit is kept for the rest of it: a list re-recorded meanwhile on the game's recording thread
 // is not mixed into a submit already being replayed. NX_CALL_TABLE=0: every call looks up.
 std::unordered_map<uint64_t, std::shared_ptr<CmdList>> g_called;
+CommandSnapshotCache<CmdList> g_call_snapshots;
+uint64_t g_call_snapshot_hits=0,g_call_snapshot_stores=0,g_call_snapshot_overflow=0;
 }  // namespace
 
-void submit_lists_reset() { g_called.clear(); }
+void submit_lists_reset() { g_called.clear();g_call_snapshots.reset(); }
 
 std::shared_ptr<CmdList> submit_command_list(uint64_t handle) {
     CpuReplayScope cpu_scope(CpuReplayStage::Traversal);
@@ -30,10 +34,15 @@ std::shared_ptr<CmdList> submit_command_list(uint64_t handle) {
         return e && e[0] == '0';
     }();
     if (off) return command_list(handle);
+    const bool fixed=command_snapshot_cache_on();
+    if(fixed)if(const auto* list=g_call_snapshots.find(handle)){++g_call_snapshot_hits;return *list;}
     auto it = g_called.find(handle);
     if (it != g_called.end()) return it->second;
     auto l = command_list(handle);
-    if (l) g_called.emplace(handle, l);
+    if(l){
+        if(fixed&&g_call_snapshots.add(handle,l))++g_call_snapshot_stores;
+        else{g_called.emplace(handle,l);if(fixed)++g_call_snapshot_overflow;}
+    }
     static const bool life = std::getenv("NX_TRACE_CMDLIFE") != nullptr;
     static int life_n = 0;
     if (life && life_n++ < 4000)
@@ -42,7 +51,13 @@ std::shared_ptr<CmdList> submit_command_list(uint64_t handle) {
     return l;
 }
 
+void command_snapshot_cache_log(){
+    if(command_snapshot_cache_on())log("nvn: command snapshot cache: %llu direct hits, %llu fixed stores, %llu overflow-map stores; %zu bytes fixed; first positive snapshot and missing-handle retry retained",
+        (unsigned long long)g_call_snapshot_hits,(unsigned long long)g_call_snapshot_stores,(unsigned long long)g_call_snapshot_overflow,sizeof g_call_snapshots);
+}
+
 void replay_list(VkCommandBuffer cb, Targets& st, const CmdList& list, int depth) {
+    struct DescriptorListBoundary {DescriptorListBoundary(){descriptor_input_barrier();}~DescriptorListBoundary(){descriptor_input_barrier();}} descriptor_boundary;
     CpuReplayScope cpu_scope(CpuReplayStage::Traversal);
     if (skin_lists_on()) skin_list_replayed(list, depth);
     for (const Cmd& c : list.cmds) {

@@ -5,7 +5,7 @@
 <a href="https://recomplauncher.com/game/sp2recomp"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 
 Bản **Splatoon 2** được biên dịch lại để chạy trực tiếp trên Windows x64,
-dùng renderer NVN trên Vulkan. Bản phát hành PC **v1.0.5** sử dụng bản game
+dùng renderer NVN trên Vulkan. Bản phát triển PC **v1.0.6** sử dụng bản game
 **USA v5.5.2** của bạn, có hỗ trợ nhập Octo Expansion tùy chọn.
 
 ## Tình trạng
@@ -15,6 +15,10 @@ chưa xác nhận 60 FPS ổn định hoặc không crash trong mọi màn chơi
 
 Bản **v1.0.5** bổ sung chọn ngôn ngữ và thiết lập giảm bộ nhớ đang thử nghiệm.
 Xem [ghi chú phát hành](docs/releases/v1.0.5.md).
+
+**v1.0.6 đang được chuẩn bị phát hành.** Xem [dự thảo thay đổi](docs/releases/v1.0.6.md)
+về renderer, khởi động, bộ nhớ, điều khiển và hiển thị. Bản này vẫn còn các giới hạn
+được nêu trong ghi chú. Liên kết tải bên dưới vẫn là v1.0.5.
 
 ## Chơi game
 
@@ -49,12 +53,16 @@ Không commit dữ liệu game, khóa, save, C++ sinh từ game, cache hoặc s�
 ## Build
 
 Xem [cách build và đóng gói](v552/README.md). Bản này dùng
-`sp2recomp-RecompLauncher.exe` riêng; launcher độc lập đang cài vẫn giữ nguyên
+`sp2recomp-helper.exe` riêng; launcher độc lập đang cài vẫn giữ nguyên
 file thực thi và cấu hình riêng.
 
 ## PC thử nghiệm
 
 Đây là máy phát triển, chưa phải cấu hình tối thiểu đã xác nhận.
+
+**Chưa thử nghiệm chơi game trên GPU AMD Radeon.** Game được thử nghiệm trên GPU
+NVIDIA bên dưới; CPU AMD Ryzen và Radeon tích hợp trong máy không đồng nghĩa với
+việc đã xác nhận khả năng tương thích GPU AMD.
 
 | Thành phần | Cấu hình |
 | --- | --- |

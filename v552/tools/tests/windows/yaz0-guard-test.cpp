@@ -34,6 +34,7 @@ static constexpr uint64_t kBswapThunk = 0x6F00000100ull;
 namespace nx {
 
 bool g_trace = false;
+std::atomic<uint64_t> g_frame{0}; // bounded load-timing diagnostics read the current frame only
 static std::string g_last_log;
 static std::string g_last_fatal;
 

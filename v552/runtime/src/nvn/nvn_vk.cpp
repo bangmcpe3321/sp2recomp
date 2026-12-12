@@ -1,5 +1,12 @@
 #include "nvn_descriptor_trace.h"
 #include "cpu_replay_profile.h"
+#include "resource_stall_profile.h"
+#include "pipeline_preparation.h"
+#include "module_variant_cache.h"
+#include "present_semaphore_bank.h"
+#include "thread_cpu_clock.h"
+#include "parallel_upload_prepare.h"
+#include "upload_workload_trace.h"
 // NVN's GPU side on Vulkan (docs/NVN.md, N3): the host device, a VkImage per NVN texture the GPU touches, the
 // replay of recorded command lists, and presenting a window texture on the host swapchain.
 //
@@ -28,6 +35,9 @@
 
 #include <nx/game.h>
 #include <nx/runtime.h>  // NX_SHADER_STATS (nx::g_frame)
+#include "present_geometry.h"
+#include "temporal_input_inventory.h"
+#include "slow_load_scope.h"
 
 #if defined(_WIN32)
 namespace nx::plat { void fps_presented(uint64_t now); }
@@ -54,6 +64,16 @@ const char* frame_csv_path() {
     static const char* path = std::getenv("NX_FRAME_CSV");
     return path && *path ? path : nullptr;
 }
+size_t frame_sample_limit() {
+    static const size_t limit = [] {
+        const char* value=std::getenv("NX_FRAME_SAMPLE_LIMIT");
+        if(!value||!*value||*value<'0'||*value>'9')return size_t(16384);
+        char* end=nullptr;const unsigned long count=std::strtoul(value,&end,10);
+        if(*end||!count)return size_t(16384);
+        return size_t(std::clamp(count,64ul,120000ul));
+    }();
+    return limit;
+}
 std::atomic<uint32_t> g_present_interval{1};
 struct SubmitCost { uint64_t replay_ns = 0, encode_ns = 0, fence_ns = 0, total_ns = 0, draws = 0; };
 struct PresentSample { uint64_t frame, ns; uint32_t interval; uint64_t pipeline_count, pipeline_ns; SubmitCost cost; };
@@ -68,18 +88,33 @@ void note_submit_cost(uint64_t replay, uint64_t encode, uint64_t fence, uint64_t
 }
 void sample_present(uint64_t now) {
     if (!frame_csv_path()) return;
+    resource_stall_presented(nx::g_frame.load(),g_last_present_ns&&now>=g_last_present_ns?now-g_last_present_ns:0,g_submit_cost.total_ns);
+    nx::load_work_note_present(nx::g_frame.load(),g_last_present_ns&&now>=g_last_present_ns?now-g_last_present_ns:0,g_submit_cost.total_ns);
     uint64_t count, ns;
     pipeline_compile_totals(count, ns);
+    if(auto* capture=upload_workload_capture())capture->presented(nx::g_frame.load(),g_submit_cost.draws,g_present_interval.load(),count-g_last_pipeline_count);
     if (g_last_present_ns) {
         PresentSample sample{nx::g_frame.load(), now - g_last_present_ns, g_present_interval.load(),
                              count - g_last_pipeline_count, ns - g_last_pipeline_ns, g_submit_cost};
-        if (g_present_samples.size() < 120000) g_present_samples.push_back(sample);
-        else { g_present_samples[g_present_next] = sample; g_present_next = (g_present_next + 1) % 120000; }
+        const size_t limit=frame_sample_limit();
+        if(g_present_samples.capacity()==0)g_present_samples.reserve(limit);
+        if (g_present_samples.size() < limit) g_present_samples.push_back(sample);
+        else { g_present_samples[g_present_next] = sample; g_present_next = (g_present_next + 1) % limit; }
     }
     g_submit_cost = {};
     g_last_present_ns = now; g_last_pipeline_count = count; g_last_pipeline_ns = ns;
 }
 void flush_present_samples() {
+    if(auto* capture=upload_workload_capture()){
+        const char* trace_path=upload_workload_path();
+        if(capture->events()){
+            if(FILE* trace=plat::fopen_utf8(trace_path,"wb")){
+                const bool written=capture->write(trace);const bool closed=std::fclose(trace)==0;
+                log("nvn: upload workload capture: %s frame %llu, %llu draws, %zu requests, %zu events; %zu bytes fixed; metadata only, no guest bytes; path %s",
+                    written&&closed?"saved":"write failed",(unsigned long long)capture->frame(),(unsigned long long)capture->draws(),capture->requests(),capture->events(),sizeof(UploadWorkloadCapture),trace_path);
+            }else log("nvn: upload workload capture: could not open %s",trace_path);
+        }else log("nvn: upload workload capture: no complete qualifying heavy frame; %llu candidate frames rejected",(unsigned long long)capture->rejected());
+    }
     const char* path = frame_csv_path();
     if (!path || g_present_samples.empty()) return;
     if (FILE* f = plat::fopen_utf8(path, "wb")) {
@@ -94,6 +129,9 @@ void flush_present_samples() {
                          (unsigned long long)sample.cost.draws);
         }
         std::fclose(f);
+        log("nvn/vk: frame recording saved %zu intervals (limit %zu, %.2f MiB backing); CPU replay and fence waits are host time, not GPU execution time",g_present_samples.size(),frame_sample_limit(),double(g_present_samples.capacity()*sizeof(PresentSample))/(1024*1024));
+    } else {
+        log("nvn/vk: could not write frame recording: %s",path);
     }
 }
 
@@ -115,9 +153,11 @@ VkExtent2D g_sc_extent{};
 VkExtent2D g_sc_current{};  // the surface's currentExtent when the swapchain was made (SUBOPTIMAL: did it change?)
 VkSurfaceTransformFlagBitsKHR g_sc_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
 VkFormat g_sc_format = VK_FORMAT_B8G8R8A8_UNORM;
-VkSemaphore g_acquired = VK_NULL_HANDLE, g_rendered = VK_NULL_HANDLE;
+VkSemaphore g_acquired = VK_NULL_HANDLE;
+PresentSemaphoreBank<VkSemaphore> g_present_semaphores;
 VkBool32 g_depth_clip_control = VK_FALSE;
 VkPhysicalDeviceFeatures g_features{};  // the core features enabled (vk_features())
+uint64_t g_compact_uniform_alignment=0;
 bool g_pipeline_libraries = false;
 VkDescriptorPool g_descriptors = VK_NULL_HANDLE;
 
@@ -286,7 +326,8 @@ bool init() {
 
     g_gipa = reinterpret_cast<void*>(gipa);
     // A window needs the surface; headless only needs a graphics queue (present_headless does no swapchain).
-    if (!make_surface() && !plat::headless()) return false;
+    const bool preparation_only=std::getenv("NX_PIPELINE_PREPARE_ONLY")!=nullptr;
+    if (!preparation_only&&!make_surface()&&!plat::headless()) return false;
 
     p_vkGetPhysicalDeviceQueueFamilyProperties(g_physical, &n, nullptr);
     std::vector<VkQueueFamilyProperties> families(n);
@@ -343,6 +384,16 @@ bool init() {
     features.pNext = &f11;
     f11.pNext = &f13;
     void** tail = &f13.pNext;
+    VkPhysicalDeviceRobustness2FeaturesEXT robust2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
+    VkPhysicalDeviceRobustness2PropertiesEXT robust2_props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_PROPERTIES_EXT};
+    const char* compact_env=std::getenv("NX_COMPACT_UNIFORMS");
+    const bool compact_requested=compact_env&&compact_env[0]=='1';
+    if(compact_requested&&has_extension(dext,VK_EXT_ROBUSTNESS_2_EXTENSION_NAME)){
+        dexts.push_back(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
+        *tail=&robust2;tail=&robust2.pNext;
+        VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};properties.pNext=&robust2_props;
+        p_vkGetPhysicalDeviceProperties2(g_physical,&properties);
+    }
     if (gpl.graphicsPipelineLibraryFastLinking) {
         dexts.push_back(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
         dexts.push_back(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
@@ -366,6 +417,16 @@ bool init() {
         *tail = &fport, tail = &fport.pNext;
     }
     p_vkGetPhysicalDeviceFeatures2(g_physical, &features);  // fills every chained struct with what it supports
+    // Enable only buffer robustness2. Image/null-descriptor behavior is unchanged.
+    robust2.robustImageAccess2=VK_FALSE;robust2.nullDescriptor=VK_FALSE;
+    const uint64_t robust_alignment=std::max<uint64_t>(16,std::max(robust2_props.robustUniformBufferAccessSizeAlignment,robust2_props.robustStorageBufferAccessSizeAlignment));
+    g_compact_uniform_alignment=compact_requested&&robust2.robustBufferAccess2&&features.features.robustBufferAccess&&
+        robust2_props.robustUniformBufferAccessSizeAlignment&&robust2_props.robustStorageBufferAccessSizeAlignment&&
+        robust_alignment<=256&&!(robust_alignment&(robust_alignment-1))?robust_alignment:0;
+    robust2.robustBufferAccess2=g_compact_uniform_alignment?VK_TRUE:VK_FALSE;
+    if(compact_requested)log("nvn/vk: compact uniforms %s; robust2 %u, UBO alignment %llu, SSBO alignment %llu, upload alignment %llu",
+        g_compact_uniform_alignment?"enabled":"unavailable: original padding retained",robust2.robustBufferAccess2,
+        (unsigned long long)robust2_props.robustUniformBufferAccessSizeAlignment,(unsigned long long)robust2_props.robustStorageBufferAccessSizeAlignment,(unsigned long long)g_compact_uniform_alignment);
     log("nvn/vk: shaderDrawParameters %u, dynamicRendering %u, dynamicRenderingUnusedAttachments %u",
         f11.shaderDrawParameters, f13.dynamicRendering, fdu.dynamicRenderingUnusedAttachments);
     g_depth_clip_control = fclip.depthClipControl;
@@ -409,23 +470,23 @@ bool init() {
     p_vkCreateFence(g_device, &fci, nullptr, &g_fence);
     VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     p_vkCreateSemaphore(g_device, &sci, nullptr, &g_acquired);
-    p_vkCreateSemaphore(g_device, &sci, nullptr, &g_rendered);
 
     // A busy submit reached 67 MB (uniforms padded to 4 KB, storage to 64 KB). Android: 128 MB, half, for an 8 GB
     // phone (docs/nvn/android-perf/MEMORY.md: the phone never filled it; big uploads have staging buffers, #72).
 #if defined(__ANDROID__)
-    make_upload_buffer(128ull << 20);
+    if(!preparation_only)make_upload_buffer(128ull << 20);
 #else
-    make_upload_buffer(256ull << 20);
+    if(!preparation_only)make_upload_buffer(256ull << 20);
 #endif
-    if (async_gpu() || synchronous_chunks()) // PATCH-SYNC-CHUNKS
+    if (!preparation_only&&(async_gpu() || synchronous_chunks())) // PATCH-SYNC-CHUNKS
         frame_init(g_pool, g_family, g_upload, g_upload_ptr, g_upload_size);
-    if (!async_gpu())
+    if (!preparation_only&&!async_gpu())
         g_descriptors = make_descriptor_pool();
     log("nvn/vk: %s, Vulkan %u.%u, queue family %u", props.deviceName, VK_API_VERSION_MAJOR(props.apiVersion),
         VK_API_VERSION_MINOR(props.apiVersion), g_family);
     g_failed = false;
     g_ready = true;
+    if(parallel_upload_prepare_on())parallel_upload_preparer(); // bounded workers ready before first large copy
     return true;
 }
 
@@ -467,6 +528,7 @@ bool make_swapchain() {
         present_pass_release();
         p_vkDestroySwapchainKHR(g_device, g_swapchain, nullptr);
         g_swapchain = VK_NULL_HANDLE;
+        g_present_semaphores.clear([](VkSemaphore semaphore){p_vkDestroySemaphore(g_device,semaphore,nullptr);});
     }
     VkSurfaceCapabilitiesKHR caps{};
     p_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_physical, g_surface, &caps);
@@ -538,7 +600,12 @@ bool make_swapchain() {
     p_vkGetSwapchainImagesKHR(g_device, g_swapchain, &n, g_sc_images.data());
     g_sc_extent = extent;
     g_sc_transform = ci.preTransform;
-    if (n > 8) log("nvn/vk: %u swapchain images: more than the 8 present semaphores (nvn_frames.cpp)", n);
+    if(!g_present_semaphores.reset(n,[](VkSemaphore& semaphore){
+        VkSemaphoreCreateInfo ci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};VkSemaphore created{};
+        if(p_vkCreateSemaphore(g_device,&ci,nullptr,&created)!=VK_SUCCESS)return false;
+        semaphore=created;return true;
+    },[](VkSemaphore semaphore){p_vkDestroySemaphore(g_device,semaphore,nullptr);})){p_vkDestroySwapchainKHR(g_device,g_swapchain,nullptr);g_swapchain=VK_NULL_HANDLE;return false;}
+    log("nvn/vk: presentation synchronization: %u image-indexed semaphores",n);
     bool drawn = pass && present_pass_targets(g_sc_format, g_sc_images, extent, ci.preTransform);
     if (pass && !drawn && present_pass_failed()) {  // the pass is out: an upright swapchain for the blit
         log("nvn/vk: present pass failed: swapchain made again for the blit");
@@ -553,13 +620,35 @@ bool make_swapchain() {
 
 std::recursive_mutex& gpu_lock() { return g_gpu; }
 
+#ifdef NX_PIPELINE_PREPARATION_FIXTURE
+void upload_workload_fixture_flush(){
+    if(auto* capture=upload_workload_capture())capture->presented(123,1200,1,0);
+    flush_present_samples();
+}
+#endif
+
 void record_present_interval(uint32_t interval) { g_present_interval = interval; }
 
 void save_pipeline_cache_on_exit() {
     // WM_CLOSE runs on the window thread. Serialize with graphics/compute pipeline
     // creation; saving here cannot interrupt an otherwise healthy presented frame.
     std::lock_guard lk(g_gpu);
+    pipeline_recipe_save();
     flush_present_samples();
+    resource_stall_save();
+    image_reuse_log();staging_reuse_log();
+    module_variants_log();
+    synchronous_chunks_log();
+    replay::lookup_hint_log();
+    replay::descriptor_input_validation_log();
+    if(const char* path=temporal_audit_path()){
+        auto& inventory=temporal_input_inventory();
+        if(inventory.size())if(FILE* file=plat::fopen_utf8(path,"wb")){
+            const bool written=inventory.write(file);const bool closed=std::fclose(file)==0;
+            log("temporal inputs: %s %zu metadata records (limit %zu, evicted %llu); motion vectors NOT verified; no GPU readback",
+                written&&closed?"saved":"failed to save",inventory.size(),inventory.limit,(unsigned long long)inventory.evicted());
+        }
+    }
     pipeline_cache_save();
     if (descriptor_cache_trace_on()) {
         auto& trace = descriptor_cache_trace();
@@ -570,11 +659,13 @@ void save_pipeline_cache_on_exit() {
 }
 
 VkDevice vk_device() { return g_device; }
+bool pipeline_preparation_device_init(){return init();}
 VkPhysicalDevice vk_physical() { return g_physical; }
 VkQueue vk_queue() { return g_queue; }
 uint32_t vk_queue_family() { return g_family; }
 bool vk_depth_clip_control() { return g_depth_clip_control; }
 const VkPhysicalDeviceFeatures& vk_features() { return g_features; }
+uint64_t compact_uniform_alignment(){return g_compact_uniform_alignment;}
 bool vk_graphics_pipeline_libraries() { return g_pipeline_libraries; }
 
 uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags want) {
@@ -670,6 +761,8 @@ bool begin(bool replay = false) {
 struct Timing {
     uint64_t submits = 0, replay_ns = 0, encode_ns = 0, fence_ns = 0, submit_ns = 0, present_ns = 0, upload_bytes = 0;
 } g_timing;
+struct ReplayThreadTiming {uint64_t cpu=0,wall=0,samples=0,unavailable=0;} g_replay_thread_timing;
+bool replay_thread_timing_on(){static const bool on=[](){const char* e=std::getenv("NX_REPLAY_THREAD_CPU");return e&&e[0]=='1';}();return on;}
 
 void end_and_wait(VkSemaphore wait, VkSemaphore signal) {
     uint64_t t0 = plat::monotonic_ns();
@@ -719,7 +812,7 @@ void log_timing(uint64_t frames) {
     last = now;
     const Timing& t = g_timing;
     uint64_t known = t.replay_ns + t.encode_ns + t.fence_ns;
-    if (render_stats_enabled()) log("nvn/vk: per frame over %llu: %.1f fps, %.1f submits, replay %.2f ms, submit (encode) %.2f ms, fence wait "
+    if (render_stats_enabled() || frame_csv_path()) log("nvn/vk: per frame over %llu: %.1f fps, %.1f submits, replay %.2f ms, submit (encode) %.2f ms, fence wait "
         "%.2f ms, other %.2f ms, present %.2f ms, upload %.2f MB",
         (unsigned long long)frames, fps, double(t.submits) / double(frames), ms(t.replay_ns), ms(t.encode_ns),
         ms(t.fence_ns), ms(t.submit_ns > known ? t.submit_ns - known : 0), ms(t.present_ns),
@@ -727,6 +820,13 @@ void log_timing(uint64_t frames) {
     static const bool gpu_stats = std::getenv("NX_GPU_PROFILE") != nullptr;
     if (render_stats_enabled() || gpu_stats) frame_log(frames);
     cpu_replay_profile_log(frames);
+    if(replay_thread_timing_on()){
+        const auto& r=g_replay_thread_timing;
+        log("thread replay: %.3f CPU ms/frame, %.3f wall ms/frame, %.2f samples/frame; %llu unavailable; thread CPU excludes scheduler/driver waits; wall includes chunk submission/waits",
+            double(r.cpu)/double(frames)/1e6,double(r.wall)/double(frames)/1e6,double(r.samples)/double(frames),(unsigned long long)r.unavailable);
+        g_replay_thread_timing={};
+    }
+    replay::descriptor_input_validation_log();
     creation_log(frames);  // pipelines and ASTC decodes of the window; saves the pipeline cache now and then
     g_timing = {};
 }
@@ -796,6 +896,8 @@ void gpu_submit(const std::vector<std::shared_ptr<CmdList>>& lists, std::shared_
     size_t split_after = gpu_profile_on() || zero_draws_on() ? SIZE_MAX : frame_plan_split(lists);
     uint64_t t0 = plat::monotonic_ns();
     const FrameTimes f0 = frame_times();
+    const bool thread_timing=replay_thread_timing_on();uint64_t thread_start=0;
+    const bool thread_start_valid=thread_timing&&thread_cpu_ns(thread_start);
     Targets st;
     for (size_t k = 0; k < lists.size(); k++) {
         replay_list(g_cb, st, *lists[k], 0);
@@ -804,6 +906,12 @@ void gpu_submit(const std::vector<std::shared_ptr<CmdList>>& lists, std::shared_
     }
     draw_end_rendering(g_cb);
     nx::nvn::draw_end_frame(g_cb);  // NX_SNAP_PASSES: the frame's per-pass report and end-of-pass snapshots
+    if(thread_timing){
+        uint64_t thread_end=0;const uint64_t wall_end=plat::monotonic_ns();
+        if(thread_start_valid&&thread_cpu_ns(thread_end)&&thread_end>=thread_start){
+            g_replay_thread_timing.cpu+=thread_end-thread_start;g_replay_thread_timing.wall+=wall_end-t0;++g_replay_thread_timing.samples;
+        }else ++g_replay_thread_timing.unavailable;
+    }
     const FrameTimes f1 = frame_times();  // the first part's submit and ring waits are not replay time
     g_timing.submits++;
     g_timing.replay_ns += plat::monotonic_ns() - t0 - (f1.encode_ns - f0.encode_ns) - (f1.fence_ns - f0.fence_ns);
@@ -952,6 +1060,7 @@ void gpu_present(uint64_t texture, const int32_t* crop) {
         present_pass_release();
         if (g_swapchain) p_vkDestroySwapchainKHR(g_device, g_swapchain, nullptr);
         g_swapchain = VK_NULL_HANDLE;
+        g_present_semaphores.clear([](VkSemaphore semaphore){p_vkDestroySemaphore(g_device,semaphore,nullptr);});
         log("nvn/vk: new window: surface and swapchain re-made");
         if (!make_surface()) return;
     }
@@ -987,7 +1096,21 @@ void gpu_present(uint64_t texture, const int32_t* crop) {
             crop[1] + crop[3] <= int32_t(src->height))  // nvnWindowSetCrop
             blit.srcOffsets[0] = {crop[0], crop[1], 0}, blit.srcOffsets[1] = {crop[0] + crop[2], crop[1] + crop[3], 1};
         blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        blit.dstOffsets[1] = {int32_t(g_sc_extent.width), int32_t(g_sc_extent.height), 1};
+        const uint32_t source_w=blit.srcOffsets[1].x-blit.srcOffsets[0].x;
+        const uint32_t source_h=blit.srcOffsets[1].y-blit.srcOffsets[0].y;
+        const auto fitted=fit_present(g_sc_extent.width,g_sc_extent.height,presentation_aspect(source_w,source_h));
+        // Clear every acquired image so bars cannot contain an older frame.
+        VkClearColorValue black{{0,0,0,1}};
+        VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
+        p_vkCmdClearColorImage(g_cb,dst.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,&black,1,&range);
+        VkImageMemoryBarrier clear_barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        clear_barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;clear_barrier.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
+        clear_barrier.oldLayout=clear_barrier.newLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        clear_barrier.srcQueueFamilyIndex=clear_barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
+        clear_barrier.image=dst.image;clear_barrier.subresourceRange=range;
+        p_vkCmdPipelineBarrier(g_cb,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,1,&clear_barrier);
+        blit.dstOffsets[0] = {int32_t(fitted.x),int32_t(fitted.y),0};
+        blit.dstOffsets[1] = {int32_t(fitted.x+fitted.width),int32_t(fitted.y+fitted.height),1};
         p_vkCmdBlitImage(g_cb, src->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,
                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
     }
@@ -1014,7 +1137,7 @@ void gpu_present(uint64_t texture, const int32_t* crop) {
         dump_swap = frame_dump_record(g_cb, dst, 1);
         transition(g_cb, dst, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);  // back, in the same command buffer
     }
-    VkSemaphore rendered = async_gpu() ? frame_rendered_semaphore(index) : g_rendered;
+    VkSemaphore rendered = g_present_semaphores.image(index);
     if (async_gpu())  // the blit's fence is not waited for (vkQueuePresentKHR waits on `rendered`); a dumped frame is
         frame_submit(acquired, rendered, {}, dump);
     else

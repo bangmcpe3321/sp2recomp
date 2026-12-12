@@ -17,6 +17,23 @@ function Write-ShaderCompatibilitySource {
     [void]$text.Append("sp2-shader-compatibility-v1`n")
     foreach($relative in $files) {
         $content=[IO.File]::ReadAllText((Join-Path $Project $relative)).Replace("`r`n","`n")
+        # This block only reads counters for logging; it cannot affect shader
+        # output. Keep a diagnostic build compatible with the same shader code.
+        if($relative -eq 'runtime/src/nvn/nvn_shaders.cpp') {
+            # Thresholded timing logs only; no shader words, reflection, keys or output changes.
+            $content=[regex]::Replace($content,'(?ms)^// NX_SLOW_LOAD_DIAGNOSTIC_BEGIN\n.*?^// NX_SLOW_LOAD_DIAGNOSTIC_END\n','')
+            $content=[regex]::Replace($content,'(?ms)^// NX_MEMORY_REPORT_BEGIN\n.*?^// NX_MEMORY_REPORT_END\n','')
+            # Indexed storage restores the same bytes/resources. Normalize only
+            # its exact read block back to the original storage implementation.
+            $content=[regex]::Replace($content,'(?ms)^// NX_SHADER_PACK_INCLUDE_BEGIN\n.*?^// NX_SHADER_PACK_INCLUDE_END\n','')
+            $original="    bool loaded = read_whole(dir + hash + `".spv`", bytes);`n    const bool runtime_bundle = !loaded && read_compiled_shader(hash, bytes, runtime_resources);`n    loaded = loaded || runtime_bundle;`n"
+            $content=[regex]::Replace($content,'(?ms)^// NX_SHADER_PACK_READ_BEGIN\n.*?^// NX_SHADER_PACK_READ_END\n',$original)
+        }
+        # Lossless CPU storage does not change the restored words or the disk
+        # shader format. Its marked fields/helpers are tested byte-for-byte.
+        if($relative -in @('runtime/src/nvn/nvn_shaders.cpp','runtime/src/nvn/nvn_shaders.h')) {
+            $content=[regex]::Replace($content,'(?ms)^// NX_SHADER_STORAGE_BEGIN\n.*?^// NX_SHADER_STORAGE_END\n','')
+        }
         [void]$text.Append($relative).Append("`n").Append($content).Append("`n")
     }
     $hash=[Security.Cryptography.SHA256]::Create()

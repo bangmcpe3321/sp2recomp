@@ -1,4 +1,5 @@
 #include "cpu_replay_profile.h"
+#include "resource_stall_profile.h"
 #include "nvn_descriptor_trace.h"
 // The VkImage behind an NVN texture, and its layout transitions (split from nvn_vk.cpp). Under the GPU lock.
 #include <algorithm>
@@ -13,6 +14,8 @@
 
 #include "nvn_vk.h"
 #include "image_memory_cache.h"
+#include "image_caps_cache.h"
+#include "platform.h"
 
 namespace nx::nvn {
 
@@ -22,18 +25,80 @@ using namespace nx::vk;
 // PATCH-IMAGE-MEMORY-CACHE: empty memory only, never image contents.
 static ImageMemoryCache& image_memory_cache() {
 #ifdef _WIN32
+    static const bool prefer_small=[](){
+        const char* e=std::getenv("NX_RETIRE_SIZE_PRIORITY");
+        return e && e[0]=='1' && !e[1];
+    }();
+    static const size_t burst_limit=[]() -> size_t {
+        const char* flag=std::getenv("NX_RETIRE_SLICES");
+        if(!flag || flag[0]!='1' || flag[1] || !vk_physical())return 128;
+        VkPhysicalDeviceProperties props{};
+        p_vkGetPhysicalDeviceProperties(vk_physical(), &props);
+        const size_t cap=props.limits.maxMemoryAllocationCount>=65536 ? 1024 : 128;
+        log("image retirement: priority=%d %zu slots during bulk cleanup, 128 steady, 128 MiB maximum, device allocation limit %u",int(prefer_small),cap,props.limits.maxMemoryAllocationCount);
+        return cap;
+    }();
     static ImageMemoryCache cache(std::getenv("NX_IMAGE_MEMORY_CACHE") &&
-        std::getenv("NX_IMAGE_MEMORY_CACHE")[0] == '0' ? 0 : (128ull << 20), 128);
+        std::getenv("NX_IMAGE_MEMORY_CACHE")[0] == '0' ? 0 : (128ull << 20), 128,
+        std::getenv("NX_IMAGE_ALLOCATION_REUSE")&&std::getenv("NX_IMAGE_ALLOCATION_REUSE")[0]=='1',burst_limit,prefer_small);
 #else
     static ImageMemoryCache cache(0, 0);
 #endif
     return cache;
 }
+void release_bulk_image_memory(VkDeviceMemory memory) { image_memory_cache().retire(memory, true); }
+size_t retirement_idle_count(){return image_memory_cache().cached_count();}
+uint64_t retirement_idle_bytes(){return image_memory_cache().cached_bytes();}
 void release_image_memory(VkDeviceMemory memory) { image_memory_cache().retire(memory); }
 void discard_image_memory(VkDeviceMemory memory) { image_memory_cache().discard(memory); }
+void image_memory_report() {
+    log("memory owners: image native allocations %llu KiB (%llu images), idle allocations %llu KiB (%zu entries); GPU allocations can overlap process private accounting",
+        (unsigned long long)(g_image_live_bytes.load()>>10),(unsigned long long)g_image_live_count.load(),
+        (unsigned long long)(image_memory_cache().cached_bytes()>>10),image_memory_cache().cached_count());
+}
+void trim_idle_image_memory() {
+    // Preserve the recent reuse window, but do not retain a finished scene's
+    // empty allocations indefinitely. No GPU wait and no live image eviction.
+    const uint64_t released=image_memory_cache().trim_idle(plat::monotonic_ns(), 10'000'000'000ull);
+    if(released >= (1ull<<20))log("nvn/vk: released %llu MiB idle image allocation cache",(unsigned long long)(released>>20));
+}
 VkResult allocate_image_memory(const VkMemoryAllocateInfo& info, VkDeviceMemory* memory) {
     return image_memory_cache().allocate(info, memory);
 }
+uint64_t image_allocation_bytes(VkDeviceMemory memory,uint64_t fallback){return image_memory_cache().allocation_bytes(memory,fallback);}
+static bool image_caps_cache_on(){static const bool on=[](){const char* e=std::getenv("NX_IMAGE_CAPS_CACHE");return e&&e[0]=='1';}();return on;}
+static ImageCapsCache<VkImageFormatProperties,512> g_image_caps;
+static ImageCapsCache<VkFormatProperties,128> g_format_caps;
+static VkResult query_image_caps(VkFormat format,VkImageType type,VkImageTiling tiling,VkImageUsageFlags usage,VkImageCreateFlags flags,VkImageFormatProperties* out){
+    auto query=[&](auto* p){return p_vkGetPhysicalDeviceImageFormatProperties(vk_physical(),format,type,tiling,usage,flags,p);};
+    if(!image_caps_cache_on())return query(out);
+    return g_image_caps.get({uint64_t(reinterpret_cast<uintptr_t>(vk_physical())),uint64_t(format),uint64_t(type),uint64_t(tiling),usage,flags},out,query);
+}
+static void query_format_caps(VkFormat format,VkFormatProperties* out){
+    auto query=[&](auto* p){p_vkGetPhysicalDeviceFormatProperties(vk_physical(),format,p);return VK_SUCCESS;};
+    if(!image_caps_cache_on()){query(out);return;}
+    g_format_caps.get({uint64_t(reinterpret_cast<uintptr_t>(vk_physical())),uint64_t(format),0,0,0,0},out,query);
+}
+void image_reuse_log(){
+    auto& cache=image_memory_cache();
+    log("resource reuse: image caps %s, %llu image-query hits / %llu misses, %llu format-query hits / %llu misses; image allocation %llu hits (%llu near-size) / %llu misses; %llu KiB idle (128 MiB cap)",image_caps_cache_on()?"on":"off",(unsigned long long)g_image_caps.hits,(unsigned long long)g_image_caps.misses,(unsigned long long)g_format_caps.hits,(unsigned long long)g_format_caps.misses,(unsigned long long)cache.hits,(unsigned long long)cache.near_hits,(unsigned long long)cache.misses,(unsigned long long)(cache.cached_bytes()>>10));
+}
+#ifdef NX_PIPELINE_PREPARATION_FIXTURE
+bool image_caps_fixture(){
+    for(auto format:{VK_FORMAT_R8G8B8A8_UNORM,VK_FORMAT_R8_UNORM}){
+        VkFormatProperties direct{},first{},second{};p_vkGetPhysicalDeviceFormatProperties(vk_physical(),format,&direct);
+        query_format_caps(format,&first);query_format_caps(format,&second);
+        if(std::memcmp(&direct,&first,sizeof direct)||std::memcmp(&direct,&second,sizeof direct))return false;
+        VkImageFormatProperties expected{},a{},b{};
+        const auto result=p_vkGetPhysicalDeviceImageFormatProperties(vk_physical(),format,VK_IMAGE_TYPE_2D,VK_IMAGE_TILING_OPTIMAL,VK_IMAGE_USAGE_TRANSFER_DST_BIT,0,&expected);
+        if(query_image_caps(format,VK_IMAGE_TYPE_2D,VK_IMAGE_TILING_OPTIMAL,VK_IMAGE_USAGE_TRANSFER_DST_BIT,0,&a)!=result||
+           query_image_caps(format,VK_IMAGE_TYPE_2D,VK_IMAGE_TILING_OPTIMAL,VK_IMAGE_USAGE_TRANSFER_DST_BIT,0,&b)!=result)return false;
+        if(result==VK_SUCCESS&&(std::memcmp(&expected,&a,sizeof a)||std::memcmp(&expected,&b,sizeof b)))return false;
+    }
+    return true;
+}
+void image_reuse_fixture_cleanup(){image_memory_cache().drain();}
+#endif
 
 // PATCH-IMGSTATS: live image bytes by host VkFormat, for the 60-frame memory report.
 namespace {
@@ -80,7 +145,7 @@ bool check(VkResult r, const char* what) {  // as nvn_vk.cpp's
 bool image_supported(VkImageCreateInfo& ci, uint32_t nvn_format) {
     auto ok = [&] {
         VkImageFormatProperties p{};
-        return p_vkGetPhysicalDeviceImageFormatProperties(vk_physical(), ci.format, ci.imageType, ci.tiling, ci.usage,
+        return query_image_caps(ci.format, ci.imageType, ci.tiling, ci.usage,
                                                           ci.flags, &p) == VK_SUCCESS &&
                ci.mipLevels <= p.maxMipLevels && ci.arrayLayers <= p.maxArrayLayers &&
                ci.extent.width <= p.maxExtent.width && ci.extent.height <= p.maxExtent.height &&
@@ -495,7 +560,7 @@ static GpuImage* image_of_impl(uint64_t guest) {
     if (!compressed) ci.usage |= aspect ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     {
         VkFormatProperties fp{};
-        p_vkGetPhysicalDeviceFormatProperties(vk_physical(), ci.format, &fp);
+        query_format_caps(ci.format, &fp);
         img->storage = !compressed && !aspect && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
         if (img->storage) ci.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
     }
@@ -508,7 +573,7 @@ static GpuImage* image_of_impl(uint64_t guest) {
                         VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
         blocks.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         VkImageFormatProperties properties{};
-        if (p_vkGetPhysicalDeviceImageFormatProperties(vk_physical(), blocks.format, blocks.imageType, blocks.tiling,
+        if (query_image_caps(blocks.format, blocks.imageType, blocks.tiling,
                                                        blocks.usage, blocks.flags, &properties) == VK_SUCCESS)
             ci = blocks;
     }
@@ -516,9 +581,11 @@ static GpuImage* image_of_impl(uint64_t guest) {
     img->block_renderable = (ci.flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT) &&
                             (ci.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
     if (!ci.pNext && !ci.queueFamilyIndexCount) img->paging_create = ci;
+    ResourceWorkScope creation_work(ResourceWorkKind::ImageCreate,t->memory,img->width,img->height,t->format,0,true);
     if (!check(p_vkCreateImage(vk_device(), &ci, nullptr, &img->image), "vkCreateImage")) return nullptr;
     VkMemoryRequirements req{};
     p_vkGetImageMemoryRequirements(vk_device(), img->image, &req);
+    creation_work.bytes(req.size);
     VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     ai.allocationSize = req.size;
     ai.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
@@ -545,9 +612,9 @@ static GpuImage* image_of_impl(uint64_t guest) {
         return nullptr;
     }
     p_vkBindImageMemory(vk_device(), img->image, img->memory, 0);
-    img->bytes = req.size;  // PATCH-MEMORY-ACCOUNTING
-    image_stats_add(t->format, req.size);  // PATCH-IMGSTATS
-    g_image_live_bytes += req.size, g_image_live_count++;
+    img->bytes = image_allocation_bytes(img->memory,req.size); // Count the actual reused allocation, including slack.
+    image_stats_add(t->format, img->bytes);  // PATCH-IMGSTATS
+    g_image_live_bytes += img->bytes, g_image_live_count++;
     constexpr VkComponentSwizzle kSwizzle[] = {VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_R,
                                                VK_COMPONENT_SWIZZLE_G,    VK_COMPONENT_SWIZZLE_B,   VK_COMPONENT_SWIZZLE_A};
     img->swizzle = {kSwizzle[t->swizzle[0]], kSwizzle[t->swizzle[1]], kSwizzle[t->swizzle[2]], kSwizzle[t->swizzle[3]]};
@@ -673,6 +740,21 @@ static GpuImage* cached_image_of(uint64_t guest) {
 static void note_image_access(GpuImage& image, bool restored) {
     image.last_access_submit = g_image_residency_epoch;
     if (restored) image.paging_protect_until = g_image_residency_epoch + 120;
+}
+
+const GpuImage* inspect_cached_image(uint64_t guest) {
+    auto* texture=get<Texture>(guest);
+    if(!texture)return nullptr;
+    if(!texture->descriptor_copy)return texture->image.get();
+    // Immutable descriptor ownership was moved into this native-image cache.
+    // Unlike cached_image_of(), observation must not update LRU/front hits,
+    // retire entries, allocate images or restore disk-backed payloads.
+    StorageKey key{texture->memory,texture->format,texture->width,texture->height,
+        texture->depth,texture->levels,texture->target,texture->samples,
+        texture->format==1?texture->pool_swizzle.load():0};
+    const auto& held=descriptor_images();
+    auto found=held.find(key);
+    return found==held.end()?texture->image.get():found->second.image.get();
 }
 
 GpuImage* image_of(uint64_t guest) {

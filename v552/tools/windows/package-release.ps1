@@ -27,6 +27,9 @@ try {
     Copy-Item -LiteralPath (Join-Path $project 'recomplauncher.json') -Destination $folder
     Copy-Item -LiteralPath (Join-Path $project 'docs/PORTABLE-WINDOWS.md') -Destination (Join-Path $folder 'README.md')
     Copy-Item -LiteralPath (Join-Path $project 'docs/RECOMPLAUNCHER.md') -Destination $folder
+    foreach($doc in @('FSR-ASPECT.md','RENDERER-PERFORMANCE.md','INDEXED-SHADER-CACHE.md','TEMPORAL-UPSCALING.md','UPLOAD-CACHE-NODES.md','DESCRIPTOR-INPUT-VALIDATION.md','SPLATOON3-RENDERER-COMPARISON.md','BUFFER-TEXTURE-LOOKUPS.md')) {
+        Copy-Item -LiteralPath (Join-Path $project ('docs/'+$doc)) -Destination $folder
+    }
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Prepare Shaders.cmd') -Destination $folder
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Verify Repair.cmd') -Destination $folder
     New-Item -ItemType Directory -Path (Join-Path $folder 'maintenance') | Out-Null

@@ -8,6 +8,9 @@
 #include "nvn_draw_state.h"
 #include "platform.h"
 #include "nvn_counter_timestamps.h"
+#include "descriptor_input_memo.h"
+#include "prepared_buffer_bindings.h"
+#include "cpu_upload_revalidation.h"
 
 namespace nx::nvn {
 
@@ -16,11 +19,13 @@ using namespace replay;
 void draw_command(VkCommandBuffer cb, const Cmd& c, const CmdList& list, const Targets& targets) {
     CpuReplayScope cpu_scope(CpuReplayStage::StateCommands);
     State& s = g_state;
+    if(c.op==Cmd::DispatchCompute||c.op==Cmd::UpdateUniformBuffer||c.op==Cmd::ReportCounter||c.op==Cmd::ResetCounter)descriptor_input_barrier();
     auto blob = [&](size_t size) -> const uint8_t* {
         return c.blob < list.blobs.size() && list.blobs[c.blob].size() >= size ? list.blobs[c.blob].data() : nullptr;
     };
     switch (c.op) {
         case Cmd::SetViewport:
+            if(!s.has_viewport||std::memcmp(s.viewport,c.i,sizeof s.viewport))prepared_buffer_bindings_changed();
             std::memcpy(s.viewport, c.i, sizeof s.viewport), s.has_viewport = true;
             break;
         case Cmd::SetRasterizerDiscard: s.rasterizer_discard = c.n != 0; break;
@@ -35,12 +40,14 @@ void draw_command(VkCommandBuffer cb, const Cmd& c, const CmdList& list, const T
         case Cmd::SetDepthRange:
             s.depth_near = c.f[0], s.depth_far = c.f[1];
             break;
-        case Cmd::BindProgram: s.program = c.a[0]; break;
+        case Cmd::BindProgram:
+            if(s.program!=c.a[0])prepared_buffer_bindings_changed();
+            s.program=c.a[0];break;
         case Cmd::BindUniformBuffer:
-            if (c.i[0] >= 0 && c.i[0] < kStages && c.i[1] >= 0 && c.i[1] < 18) s.uniforms[c.i[0]][c.i[1]] = {c.a[0], c.a[1]};
+            if (c.i[0] >= 0 && c.i[0] < kStages && c.i[1] >= 0 && c.i[1] < 18) prepared_buffer_bind_range(s.uniforms[c.i[0]][c.i[1]],c.a[0],c.a[1]);
             break;
         case Cmd::BindStorageBuffer:
-            if (c.i[0] >= 0 && c.i[0] < kStages && c.i[1] >= 0 && c.i[1] < 16) s.storage[c.i[0]][c.i[1]] = {c.a[0], c.a[1]};
+            if (c.i[0] >= 0 && c.i[0] < kStages && c.i[1] >= 0 && c.i[1] < 16) prepared_buffer_bind_range(s.storage[c.i[0]][c.i[1]],c.a[0],c.a[1]);
             break;
         case Cmd::BindDeferred: {
             const DeferredValues* dv = current_deferred();
@@ -57,8 +64,8 @@ void draw_command(VkCommandBuffer cb, const Cmd& c, const CmdList& list, const T
                 int slot = c.i[1] + int(k);
                 if (c.mask == 0 && slot >= 0 && slot < 32) s.textures[st][slot] = value(0);
                 if (c.mask == 1 && slot >= 0 && slot < 16) s.images[st][slot] = value(0);
-                if (c.mask == 2 && slot >= 0 && slot < 18) s.uniforms[st][slot] = {value(0), value(1)};
-                if (c.mask == 3 && slot >= 0 && slot < 16) s.storage[st][slot] = {value(0), value(1)};
+                if (c.mask == 2 && slot >= 0 && slot < 18) prepared_buffer_bind_range(s.uniforms[st][slot],value(0),value(1));
+                if (c.mask == 3 && slot >= 0 && slot < 16) prepared_buffer_bind_range(s.storage[st][slot],value(0),value(1));
             }
             break;
         }
@@ -116,7 +123,9 @@ void draw_command(VkCommandBuffer cb, const Cmd& c, const CmdList& list, const T
             if (c.blob < list.blobs.size())
                 if (uint8_t* p = const_cast<uint8_t*>(guest_bytes(c.a[0] + off))) {
                     std::memcpy(p, list.blobs[c.blob].data(), list.blobs[c.blob].size());
-                    dedup_invalidate(p, list.blobs[c.blob].size());
+                    if(cpu_upload_revalidation_on()&&!written_overlaps(p,list.blobs[c.blob].size()))
+                        dedup_cpu_invalidate(p,list.blobs[c.blob].size());
+                    else dedup_invalidate(p, list.blobs[c.blob].size());
                     written_cpu_write(p, list.blobs[c.blob].size());
                 }
             break;

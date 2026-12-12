@@ -23,6 +23,7 @@
 
 #include "platform.h"
 #include "recomp_paths.h"
+#include "nvn/resource_stall_profile.h"
 #include "aoc_content.h"
 
 namespace fs = std::filesystem;
@@ -344,7 +345,9 @@ uint64_t read_at(const File& file, int64_t off, uint64_t buf, uint64_t size, boo
     uint64_t n = plat::read_at(file.f, off, reinterpret_cast<void*>(buf), size);
     ok = !(n == 0 && size > 0 && std::ferror(file.f));
     fs_note_read(file.path, buf, off, size, n, file.last_known_size.load(std::memory_order_relaxed));
-    uint64_t ms = (plat::monotonic_ns() - t0) / 1'000'000;
+    const uint64_t elapsed=plat::monotonic_ns()-t0;
+    nvn::resource_file_completed(elapsed,n);
+    uint64_t ms = elapsed / 1'000'000;
     if (g_trace) log("fs: read %s at %lld size %llu -> %llu", file.path.c_str(), (long long)off, (unsigned long long)size,
                      (unsigned long long)n);
     if (trace_fs() && file.path.find(".bwav") != std::string::npos) {  // streamed audio: is it being consumed?

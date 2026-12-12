@@ -32,7 +32,7 @@ namespace Sp2Recomp.Launcher {
         static readonly HashSet<string> Extensions = new HashSet<string>(new[]{".szs",".sarc",".pack",".bfres",".bfsha",".bnsh",".sharcb",".byml",".byaml",".esetb"}, StringComparer.OrdinalIgnoreCase);
         internal static bool ShaderAsset(string path){return Extensions.Contains(Path.GetExtension(path));}
         static string QuickPath(string cache){return Path.Combine(cache,"launcher-quick-v1.xml");}
-        static PreparationReceipt Index(string cache,CancellationToken token) {
+        internal static PreparationReceipt Index(string cache,CancellationToken token) {
             token.ThrowIfCancellationRequested();string path=Path.Combine(cache,"launcher-preparation-v1.xml");
             if(!File.Exists(path)||new FileInfo(path).Length>(32L<<20))return null;
             Development.Plain(path);var index=Storage.Read<PreparationReceipt>(path);

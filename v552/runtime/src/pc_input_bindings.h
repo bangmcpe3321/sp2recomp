@@ -26,7 +26,7 @@ struct PcKeyBinding {
                 if (++digits>3) return false;
                 value=value*10+unsigned(*p++-'0');
             }
-            if (!value || value>254 || value==112 || value==114 || value==122) return false;
+            if (!value || value>254 || value==114 || value==122) return false;
             for (unsigned i=0;i<size;i++) if (parsed[i]==value) return false;
             parsed[size++]=value;
             if (!*p) break;

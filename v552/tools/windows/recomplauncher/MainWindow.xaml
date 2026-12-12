@@ -103,7 +103,7 @@
               </Border>
               <Border Background="#211C2B" CornerRadius="10" Padding="14,18" Margin="0,0,8,0">
                 <StackPanel><CheckBox x:Name="MouseControl" Content="Mouse gyro"/>
-                  <TextBlock Text="F1 lock / right mouse hold" Foreground="{StaticResource Muted}" FontSize="11" Margin="0,12,0,0"/></StackPanel>
+                  <TextBlock Text="Automatic mouse capture while focused" Foreground="{StaticResource Muted}" FontSize="11" Margin="0,12,0,0"/></StackPanel>
               </Border>
               <Border Background="#211C2B" CornerRadius="10" Padding="14,18">
                 <StackPanel><CheckBox x:Name="FpsControl" Content="FPS counter"/>
@@ -166,7 +166,7 @@
             <TextBlock Text="Keyboard + mouse" Foreground="#C9FC45" Margin="0,8,0,10"/>
             <TextBlock Text="Click a binding, then press a key or mouse button. Esc cancels recording. Changes are saved for your next game session." TextWrapping="Wrap" Foreground="{StaticResource Muted}" LineHeight="22"/>
             <Border Background="#211C2B" CornerRadius="10" Padding="16" Margin="0,16,0,10">
-              <StackPanel><TextBlock Text="F1 locks / unlocks the mouse. F3 toggles FPS; F11 toggles fullscreen." TextWrapping="Wrap"/><TextBlock Text="Controller buttons stay native. Right mouse also provides temporary camera capture. Mouse aim mode is selected on the Play page." Foreground="{StaticResource Muted}" FontSize="12" TextWrapping="Wrap" Margin="0,6,0,0"/></StackPanel>
+              <StackPanel><TextBlock Text="Mouse aim captures automatically while focused. F3 toggles FPS; F11 toggles fullscreen." TextWrapping="Wrap"/><TextBlock Text="Controller buttons stay native. Alt-Tab releases mouse capture; returning restores it. Mouse aim mode is selected on the Play page." Foreground="{StaticResource Muted}" FontSize="12" TextWrapping="Wrap" Margin="0,6,0,0"/></StackPanel>
             </Border>
             <TextBlock x:Name="BindingStatus" Text="Select a binding to change it." Foreground="#C9FC45" TextWrapping="Wrap" Margin="0,8,0,8"/>
             <StackPanel x:Name="BindingRows"/>
@@ -188,6 +188,8 @@
             <TextBlock Text="The folder should contain private\analysis\main.bin and private\extract\romfs." TextWrapping="Wrap" Foreground="{StaticResource Muted}" FontSize="12" Margin="0,10,0,22"/>
             <Border Background="#211C2B" CornerRadius="10" Padding="20">
               <StackPanel>
+                <CheckBox x:Name="TutorialControl" Content="Skip opening tutorial"/>
+                <TextBlock Text="Off by default. A verified save backup is required; otherwise the tutorial runs normally." TextWrapping="Wrap" Foreground="{StaticResource Muted}" FontSize="12" Margin="52,7,0,20"/>
                 <CheckBox x:Name="FullscreenControl" Content="Start in fullscreen"/>
                 <TextBlock Text="F11 switches between windowed and fullscreen." Foreground="{StaticResource Muted}" FontSize="12" Margin="52,7,0,20"/>
                 <CheckBox x:Name="UltrawideControl" Content="Ultrawide (21:9)"/>
@@ -208,10 +210,10 @@
             <Border Background="#211C2B" CornerRadius="10" Padding="22">
               <StackPanel>
                 <TextBlock Text="DEFAULT CONTROLS — CHANGE THEM IN INPUTS" FontWeight="Bold" Foreground="#C9FC45" FontSize="11"/>
-                <TextBlock Text="WASD / arrows    Move / menu stick&#10;Mouse movement    Aim while locked&#10;F1    Lock / unlock mouse&#10;Right mouse    Temporary mouse look&#10;F    A — confirm / interact&#10;Space    B — jump / back&#10;J    X — game menu&#10;K    Y — reset camera&#10;Q / E    L / R (R: sub weapon)&#10;Shift / Z    ZL — squid / swim&#10;Left click / C    ZR — shoot&#10;Enter / Esc    + / −&#10;F3    FPS overlay&#10;F11 / Alt+Enter    Fullscreen&#10;[ / ]    Sensitivity (mouse gyro only)&#10;Switch Pro    Native buttons, sticks and gyro" LineHeight="28" Margin="0,14,0,0"/>
+                <TextBlock Text="WASD / arrows    Move / menu stick&#10;Mouse movement    Aim (automatic capture while focused)&#10;Alt-Tab    Release mouse / switch apps&#10;Ctrl+F3    Settings panel / release mouse&#10;F    A — confirm / interact&#10;Space    B — jump / back&#10;J    X — game menu&#10;K    Y — reset camera&#10;Q / E    L / R (R: sub weapon)&#10;Shift / Z    ZL — squid / swim&#10;Left click / C    ZR — shoot&#10;Enter / Esc    + / −&#10;F3    FPS overlay&#10;F11 / Alt+Enter    Fullscreen&#10;[ / ]    Sensitivity (mouse gyro only)&#10;Switch Pro    Native buttons, sticks and gyro" LineHeight="28" Margin="0,14,0,0"/>
               </StackPanel>
             </Border>
-            <TextBlock Text="Default mouse aiming uses the right stick. For vertical mouse aim, turn Motion Controls OFF in the game’s TV/Tabletop options. F1 lock releases when you switch away; press F1 again after returning." TextWrapping="Wrap" Foreground="{StaticResource Muted}" Margin="0,12,0,0"/>
+            <TextBlock Text="Default mouse aiming uses the right stick. For vertical mouse aim, turn Motion Controls OFF in the game’s TV/Tabletop options. Mouse capture releases when you switch away and restores automatically when you return." TextWrapping="Wrap" Foreground="{StaticResource Muted}" Margin="0,12,0,0"/>
             <TextBlock Text="The port is in development. Game data is supplied locally. Each launch writes a log you can open below." TextWrapping="Wrap" Foreground="{StaticResource Muted}" LineHeight="24" Margin="0,22,0,20"/>
             <Button x:Name="RepoControl" Content="View project on GitHub ↗" HorizontalAlignment="Left"/>
           </StackPanel>

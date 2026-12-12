@@ -4,6 +4,7 @@
 #include <deque>
 
 #include "ipc.h"
+#include "sp2_display_mode.h"
 #include <nx/language.h>
 
 namespace nx {
@@ -58,14 +59,16 @@ std::shared_ptr<Service> common_state_getter() {
             return 0u;
         };
         // NX_HANDHELD=1: handheld mode, so the game renders for 1280x720 (a lighter GPU load) instead of docked 1080p.
-        static const bool handheld = std::getenv("NX_HANDHELD") != nullptr;
+        static const bool handheld = sp2::handheld_display_mode();
+        log("SP2 display profile: %s; operation/performance/display size agree",handheld?"handheld 1280x720":"docked 1920x1080");
         s.cmds[5] = [](IpcCtx& c) { c.push<uint8_t>(handheld ? 0 : 1); return 0u; };   // GetOperationMode
         s.cmds[6] = [](IpcCtx& c) { c.push<uint32_t>(handheld ? 0 : 1); return 0u; };  // GetPerformanceMode
         s.cmds[9] = [](IpcCtx& c) { c.push<uint8_t>(1); return 0u; };   // GetCurrentFocusState: in focus
         // NX_RENDER_RES=<w>x<h>: the size the game renders at, while it stays docked (a resolution scale: the game sizes
         // its window textures and targets from this answer; the present step stretches the picture to the window).
         static const std::pair<uint32_t, uint32_t> res = [] {
-            uint32_t w = handheld ? 1280 : 1920, h = handheld ? 720 : 1080, rw = 0, rh = 0;
+            const auto native=sp2::native_display_size(handheld);
+            uint32_t w = native.first, h = native.second, rw = 0, rh = 0;
             if (const char* e = std::getenv("NX_RENDER_RES"); e && std::sscanf(e, "%ux%u", &rw, &rh) == 2 && rw >= 320 && rh >= 180)
                 w = rw, h = rh;
             return std::pair<uint32_t, uint32_t>{w, h};

@@ -5,7 +5,7 @@
 <a href="https://recomplauncher.com/game/sp2recomp"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 
 A native **Splatoon 2** recompilation for Windows x64, using an NVN-on-Vulkan
-renderer. The v1.0.5 PC release targets your own **USA game v5.5.2** copy, with
+renderer. The v1.0.6 development build targets your own **USA game v5.5.2** copy, with
 optional Octo Expansion support.
 
 ## Status
@@ -16,6 +16,10 @@ and crash-free play in every stage are not established.
 
 **v1.0.5** adds a saved game-language selector and experimental lower-memory
 settings. See the [release notes](docs/releases/v1.0.5.md).
+
+**v1.0.6 is in release preparation.** See the [draft changes](docs/releases/v1.0.6.md)
+for renderer, startup, memory, input and display improvements and remaining limits.
+The download below remains the published v1.0.5 release.
 
 ## Play
 
@@ -51,12 +55,16 @@ outside version control.
 ## Build
 
 See [building and packaging v5.5.2](v552/README.md). The release uses the separate
-`sp2recomp-RecompLauncher.exe`; existing standalone launcher installations retain
+`sp2recomp-helper.exe`; existing standalone launcher installations retain
 their own executable and preferences.
 
 ## Tested PC
 
 This is the development PC, not a verified minimum specification.
+
+**AMD Radeon GPUs have not been tested for gameplay.** Gameplay testing uses the
+NVIDIA GPU listed below; the AMD Ryzen CPU and integrated Radeon listed in this
+PC do not establish AMD GPU compatibility.
 
 | Component | Specification |
 | --- | --- |

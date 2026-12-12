@@ -1,6 +1,7 @@
 // Main build 592c7051a4e620563d0296096d8f0ac5 only; see patch_tutorial_skip.py.
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -33,6 +34,7 @@ struct Progress {
 std::mutex progress_lock;
 Progress progress;
 bool prepared = false;
+std::atomic<bool> disabled_for_launch{false};
 constexpr unsigned kDelay = 180;
 
 namespace fs = std::filesystem;
@@ -84,7 +86,7 @@ bool same_file(const fs::path& a, const fs::path& b) {
 
 bool tutorial_skip_enabled() {
     const char* option = std::getenv("NX_SKIP_TUTORIAL");
-    return !option || std::strcmp(option, "1") == 0;
+    return option && std::strcmp(option, "1") == 0 && !disabled_for_launch.load(std::memory_order_acquire);
 }
 
 void tutorial_skip_prepare(const std::string& data_root) {
@@ -93,9 +95,11 @@ void tutorial_skip_prepare(const std::string& data_root) {
         return;
     }
     std::lock_guard lock(progress_lock);
-    if (prepared) return;
+    if (prepared || disabled_for_launch.load(std::memory_order_relaxed)) return;
     try {
-        const fs::path input = fs::u8path(data_root);
+        const char* portable = std::getenv("RECOMPLAUNCHER_DATA");
+        const bool is_portable = portable && *portable;
+        const fs::path input = fs::u8path(is_portable ? std::string(portable) : data_root);
         for (const auto& part : input) {
             // Absolute-path normalization must not hide a junction followed by
             // '..' before plain_path gets to inspect the original ancestors.
@@ -104,7 +108,9 @@ void tutorial_skip_prepare(const std::string& data_root) {
         const fs::path root = fs::absolute(input);
         plain_path(root);
         if (!fs::is_directory(root)) throw std::runtime_error("data root is not a directory");
-        const fs::path user = root / "user";
+        // Match hle_fs/plat::save_root: portable saves are outside the extracted
+        // content generation. Development runs retain the whole user backup.
+        const fs::path user = root / (is_portable ? "saves" : "user");
         const bool has_user = fs::exists(fs::symlink_status(user));
         const auto entries = has_user ? save_entries(user) : std::vector<fs::path>{};
         const fs::path parent = root / "tutorial-skip-backups";
@@ -118,7 +124,7 @@ void tutorial_skip_prepare(const std::string& data_root) {
         }
         if (backup.empty()) throw std::runtime_error("cannot create a unique save backup");
         if (has_user) {
-            const fs::path destination = backup / "user-before";
+            const fs::path destination = backup / (is_portable ? "saves-before" : "user-before");
             fs::create_directory(destination);
             for (const auto& relative : entries) {
                 const fs::path source = user / relative, target = destination / relative;
@@ -141,7 +147,7 @@ void tutorial_skip_prepare(const std::string& data_root) {
             throw std::runtime_error("save tree appeared during backup");
         }
         std::ofstream marker(backup / "backup-complete.txt");
-        marker << (has_user ? "Verified development user-before backup.\n" : "No development user directory existed.\n");
+        marker << (has_user ? "Verified tutorial-skip save backup.\n" : "No existing save directory was present.\n");
         marker.close();
         if (!marker) throw std::runtime_error("cannot record save backup completion");
         const auto encoded = backup.u8string();
@@ -149,7 +155,9 @@ void tutorial_skip_prepare(const std::string& data_root) {
             std::string(encoded.begin(), encoded.end()).c_str());
         prepared = true;
     } catch (const std::exception& error) {
-        fatal("tutorial skip: refusing guest startup without a verified save backup: %s", error.what());
+        disabled_for_launch.store(true, std::memory_order_release);
+        progress = {};
+        log("tutorial skip: WARNING: save backup unavailable (%s); skipping disabled for this launch; attempting normal startup without tutorial-skip changes", error.what());
     }
 }
 
@@ -157,7 +165,12 @@ void tutorial_skip_tick(TutorialPhase phase, uint64_t owner, uint64_t actor) {
     if (!tutorial_skip_enabled()) return;
 
     std::lock_guard lock(progress_lock);
-    if (!prepared) fatal("tutorial skip: save backup has not been prepared");
+    if (disabled_for_launch.load(std::memory_order_relaxed)) return;
+    if (!prepared) {
+        disabled_for_launch.store(true, std::memory_order_release);
+        log("tutorial skip: WARNING: no verified save backup; skipping disabled for this launch");
+        return;
+    }
     uint64_t offset;
     const char* name;
     switch (phase) {

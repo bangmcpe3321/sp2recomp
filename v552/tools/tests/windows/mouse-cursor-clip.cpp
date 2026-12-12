@@ -24,23 +24,24 @@ static BOOL WINAPI FakeClip(const RECT* r) {
 #define ClientToScreen FakeScreen
 #define ClipCursor FakeClip
 #include "mouse_cursor_clip.h"
-#include "mouse_capture_lock.h"
+#include "mouse_auto_capture.h"
 
 int main() {
     nx::plat::MouseCursorClip clip;
-    nx::plat::MouseCaptureLock mode;
-    assert(mode.toggle() && clip.update(game));
+    nx::plat::MouseAutoCapture mode;
+    mode.focused=true;
+    assert(mode.wanted(true,true,false,false) && clip.update(game));
     assert(confined && clipped.left == 120 && clipped.top == 80 && clipped.right == 1400 && clipped.bottom == 800);
     // The API receives the client rectangle in screen coordinates, including negative monitor origins.
     origin = {-1920, -200}; client = {0, 0, 1920, 1080};
     assert(clip.update(game));
     assert(clipped.left == -1920 && clipped.top == -200 && clipped.right == 0 && clipped.bottom == 880);
-    assert(mode.button(true) && mode.button(false)); // Right-button release keeps F1 lock.
-    assert(!mode.toggle()); clip.release(); assert(!confined && releases == 1);
+    mode.suspend();assert(!mode.wanted(true,true,false,false));clip.release();assert(!confined&&releases==1);
+    mode.resume();assert(mode.wanted(true,true,false,false));
     clip.release(); assert(releases == 1); // Do not release another application's clip when we own none.
-    assert(mode.button(true) && clip.update(game));
+    assert(clip.update(game));
     foreground = reinterpret_cast<HWND>(2);
-    assert(!clip.update(game) && !confined); assert(!mode.release());
+    assert(!clip.update(game) && !confined);mode.focused=false;assert(!mode.wanted(true,true,false,false));
     int before = releases;
     assert(!clip.update(game) && releases == before); // Background refresh cannot steal cursor confinement.
     foreground = game; assert(clip.update(game));
@@ -50,5 +51,5 @@ int main() {
     assert(clip.update(game)); convert_ok = false; assert(!clip.update(game) && !confined); convert_ok = true;
     assert(clip.update(game)); clip_ok = false; assert(!clip.update(game) && !confined); clip_ok = true;
     assert(!clip.update(nullptr));
-    std::puts("PASS: client bounds, monitor move/resize, F1/button state, focus loss, minimize, geometry/API failure, release ownership");
+    std::puts("PASS: client bounds, monitor move/resize, automatic policy, focus loss, minimize, geometry/API failure, release ownership");
 }

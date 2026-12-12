@@ -23,6 +23,7 @@
 #include "nvn_shaders.h"
 #include "command_compaction.h"
 #include "command_storage.h"
+#include "kept-storage-pages.h"
 
 namespace nx::nvn {
 
@@ -82,6 +83,12 @@ uint64_t command_memory_address(uint64_t pool, uint64_t offset) {
 std::map<uint64_t, std::pair<uint64_t, uint64_t>> g_regions;  // start -> (end, handle)
 std::mutex g_handles_lock;
 std::map<uint64_t, HandleEntry> g_handles;
+KeptStoragePages g_kept_pages;
+bool kept_pages_enabled(){
+    static const bool on=[](){const char* e=std::getenv("NX_KEPT_STORAGE_PAGES");return e && e[0]=='1' && e[1]==0;}();
+    return on;
+}
+uint64_t g_page_skips=0,g_page_scans=0;
 struct KeptList {
     std::shared_ptr<CmdList> list;
     uint64_t used = 0;
@@ -116,6 +123,20 @@ uint64_t recorded_list_bytes(const CmdList& list) {
         list.textures.capacity() * sizeof(std::shared_ptr<RecordedTexture>);
     for (const auto& blob : list.blobs) bytes += blob.capacity();
     return bytes;
+}
+void command_memory_report_impl() {
+    std::unique_lock lock(g_handles_lock,std::try_to_lock);
+    if(!lock.owns_lock()){log("memory owners: commands busy; sample skipped");return;}
+    std::set<const CmdList*> seen;
+    uint64_t arrays=0,packed=0;
+    for(const auto& [handle,entry]:g_handles)
+        if(entry.list&&seen.insert(entry.list.get()).second)arrays+=recorded_list_bytes(*entry.list);
+    for(const auto& [handle,entry]:g_kept_lists){
+        if(entry.list&&seen.insert(entry.list.get()).second)arrays+=recorded_list_bytes(*entry.list);
+        if(entry.packed)packed+=entry.packed->resident_bytes();
+    }
+    log("memory owners: command arrays %llu KiB, packed %llu KiB, %zu unique lists (%zu active handles, %zu kept); excludes replay-only owners and shared texture metadata",
+        (unsigned long long)(arrays>>10),(unsigned long long)(packed>>10),seen.size(),g_handles.size(),g_kept_lists.size());
 }
 uint64_t kept_byte_budget() {
     static const uint64_t bytes = [] {
@@ -312,6 +333,7 @@ void keep_list(uint64_t h, const HandleEntry& source) {
     k.list = source.list;
     update_kept_bytes(k);
     k.storage = source.start;
+    if(kept_pages_enabled())g_kept_pages.add(k.storage);
     touch_kept(h, k);
     const size_t cap = kept_list_cap();
     if (g_kept_order.size() > 2 * g_kept_lists.size() + 4096) {
@@ -811,6 +833,7 @@ void CallCommands(CPU& c) {
 }
 
 }  // namespace
+void command_memory_report() { command_memory_report_impl(); }
 
 void record(uint64_t guest, Cmd cmd, const void* blob, size_t size,
             std::vector<std::shared_ptr<RecordedTexture>> textures) {
@@ -937,13 +960,23 @@ void command_memory_released(uint64_t gpu, uint64_t size) {
     // Overlap-kept lists are still command-memory contents. Once that pool
     // ends they cannot be submitted again; the fallback cache must release its
     // ownership too. Other in-flight/shared owners keep their lists alive.
-    for (auto it = g_kept_lists.begin(); it != g_kept_lists.end();) {
-        const uint64_t address = it->second.storage;
-        if (address >= gpu && address - gpu < size) {
-            kept_bytes += kept_array_bytes(it->second);
-            it = erase_kept_list(it);
-            ++kept;
-        } else ++it;
+    const bool indexed=kept_pages_enabled();
+    if(indexed && !g_kept_pages.possible(gpu,size)){
+        ++g_page_skips;
+    }else{
+        ++g_page_scans;
+        if(indexed)g_kept_pages.reset();
+        for (auto it = g_kept_lists.begin(); it != g_kept_lists.end();) {
+            const uint64_t address = it->second.storage;
+            if (address >= gpu && address - gpu < size) {
+                kept_bytes += kept_array_bytes(it->second);
+                it = erase_kept_list(it);
+                ++kept;
+            } else {
+                if(indexed)g_kept_pages.add(address);
+                ++it;
+            }
+        }
     }
     if (kept) {
         std::deque<std::pair<uint64_t, uint64_t>> live;
@@ -952,6 +985,8 @@ void command_memory_released(uint64_t gpu, uint64_t size) {
                 live.push_back(e);
         g_kept_order.swap(live);
     }
+    if((g_page_skips+g_page_scans)%128==0)
+        log("kept storage pages: %llu skips, %llu full scans",(unsigned long long)g_page_skips,(unsigned long long)g_page_scans);
     static uint64_t released_kept = 0;
     released_kept += kept;
     if (n || kept)

@@ -23,6 +23,7 @@ namespace {
 
 VkPipelineCache g_cache = VK_NULL_HANDLE;
 bool g_tried = false;
+bool g_loaded_data = false;
 uint64_t g_cache_revision = 0, g_saved_revision = 0;
 std::string g_path;
 uint64_t g_pipelines = 0, g_pipeline_ns = 0, g_astc = 0, g_astc_ns = 0;
@@ -73,10 +74,13 @@ VkPipelineCache pipeline_cache() {
         g_cache = VK_NULL_HANDLE;
         if (p_vkCreatePipelineCache(vk_device(), &ci, nullptr, &g_cache) != VK_SUCCESS) g_cache = VK_NULL_HANDLE;
     }
+    g_loaded_data=!data.empty()&&g_cache;
     log("nvn/vk: pipeline cache %s (%zu bytes loaded)", g_path.c_str(), data.size());
     return g_cache;
 }
 
+bool pipeline_cache_loaded(){return g_loaded_data;}
+bool pipeline_cache_persisted(){return g_cache&&g_cache_revision==g_saved_revision;}
 void pipeline_cache_save() {
     if (!g_cache || g_cache_revision == g_saved_revision) return;
     size_t n = 0;

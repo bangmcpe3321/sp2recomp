@@ -63,6 +63,6 @@ namespace Sp2Recomp.Launcher {
         }
         public static string Display(string keys) { return string.Join(" / ",keys.Split(',').Select(v=>KeyName(int.Parse(v,CultureInfo.InvariantCulture))).ToArray()); }
         public static int Normalize(int code) { if(code==160||code==161)return 16;if(code==162||code==163)return 17;if(code==164||code==165)return 18;return code; }
-        public static bool Reserved(int code) { return code==112||code==114||code==122; } // F1 mouse lock, F3 overlay, F11 fullscreen
+        public static bool Reserved(int code) { return code==114||code==122; } // F3 overlay, F11 fullscreen
     }
 }

@@ -11,7 +11,7 @@ import xml.etree.ElementTree as ET
 
 launcher = Path(sys.argv[1]).resolve()
 root = Path(tempfile.mkdtemp(prefix="sp2-shader-startup-"))
-helper = root / "sp2recomp-RecompLauncher.exe"
+helper = root / "sp2recomp-helper.exe"
 shutil.copy2(launcher, helper)
 compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
 subprocess.run([str(compiler), "/nologo", "/target:exe", "/platform:x64",
@@ -56,9 +56,15 @@ def data_for(name):
 
 
 def run(data, mode="--play", prep_exit=0, expected=0, options=()):
+    # This child is a tiny synthetic executable. Exercise the real CLI without
+    # requiring gameplay's 5 GiB headroom on the test host. Keep explicitly
+    # selected low-memory/floor cases intact; never change the installed helper.
+    if not any(v.startswith("--free-ram-floor=") or v=="--memory-profile=low" for v in options):
+        options=(*options,"--free-ram-floor=0")
     env = os.environ.copy()
     env["SP2_LAUNCH_PROGRESS"] = "0"
     env["SP2_FIXTURE_PREP_EXIT"] = str(prep_exit)
+    env["NX_SHADER_PACK_PATH"] = "stale-inherited-path"
     p = subprocess.run([str(helper), mode, "--data=" + str(data), *options], env=env,
                        capture_output=True, text=True, encoding="utf-8", timeout=30)
     check(p.returncode == expected, f"{mode}: {p.returncode}: {p.stdout} {p.stderr}")
@@ -80,6 +86,13 @@ check(progress.index("Verifying shader cache") < progress.index("Starting the ga
       "Game startup was reported before cache verification")
 receipt = data / "cache/spirv/launcher-preparation-v1.xml"
 check(receipt.exists(), "Complete preparation receipt missing")
+pack = data / "cache/spirv/prepared-v1.pack"
+check(pack.exists() and pack.read_bytes()[:8] == b"SP2PACK1", "Prepared shader pack missing")
+pack_stamp = (pack.stat().st_size, pack.stat().st_mtime_ns)
+previous = order(data)
+run(data, "--pack-shaders-only")
+check(order(data) == previous, "Cache consolidation launched gameplay or recompiled shaders")
+check((pack.stat().st_size, pack.stat().st_mtime_ns) == pack_stamp, "Current shader pack was rebuilt")
 run(data)
 check(order(data) == ["precompile", "game", "game"], "Current cache compiled again")
 # A valid PE overlay changes native binary bytes, length and timestamp, as an
@@ -144,6 +157,8 @@ check(env["NX_MEM_LIMIT_GB"] == "10" and env["NX_LOG"] == str(data / "logs/game.
 check(env["NX_SHADER_PREPARATION_PROGRESS"] == "" and env["NX_SHADER_PREPARATION_CANCEL"] == "",
       "Compiler progress/cancellation flags leaked into gameplay")
 check(env["NX_SHADER_VERIFY"] == "", "Manual verification flag leaked into gameplay")
+check(env["NX_SHADER_PACK_PATH"] == str(data / "cache/spirv/prepared-v1.pack"),
+      "Current indexed cache was not passed to gameplay")
 
 # Completed indexes from older builds are adopted once without a file-by-file
 # check. A present invalid marker (canceled/partial preparation) must not adopt.
@@ -184,11 +199,15 @@ data, _ = data_for("partial")
 run(data, prep_exit=2)
 check(order(data) == ["precompile", "game"], "Partial result lost first-use fallback")
 check(not (data / "cache/spirv/launcher-preparation-v1.xml").exists(), "Partial result marked complete")
+partial_env = dict(line.split("=", 1) for line in (data / "environment.txt").read_text().splitlines())
+check(partial_env["NX_SHADER_PACK_PATH"] == "", "Partial preparation inherited an unverified pack")
 run(data, prep_exit=2)
 check(order(data) == ["precompile", "game", "precompile", "game"], "Partial result was not retried")
 data, _ = data_for("integration")
 run(data, "--integration-check")
 check(order(data) == [], "Read-only integration check launched a child")
+run(data, "--pack-shaders-only", expected=1)
+check(order(data) == [], "Pack-only maintenance launched compilation or gameplay")
 data, _ = data_for("memory-options")
 run(data)
 before = order(data)
@@ -203,6 +222,146 @@ run(data, options=("--memory-profile=low", "--free-ram-floor=2"))
 check("NX_MIN_FREE_GB=2" in (data / "memory-environment.txt").read_text(), "Explicit floor ignored")
 run(data, options=("--memory-profile=invalid",), expected=1)
 run(data, options=("--free-ram-floor=-1",), expected=1)
+before = order(data)
+run(data, options=("--memory-report=1", "--language=ja"))
+check(order(data) == before + ["game"], "Diagnostics or language invalidated prepared shaders")
+values = (data / "memory-environment.txt").read_text()
+check("NX_MEMORY_REPORT=1" in values and "NX_LANGUAGE=ja" in values, "Memory report/language not forwarded")
+run(data)
+check("NX_MEMORY_REPORT=0" in (data / "memory-environment.txt").read_text(), "Memory diagnostics enabled by default")
+run(data, options=("--memory-report=invalid",), expected=1)
+data, _ = data_for("missing-setup-record")
+(data / "ready.xml").unlink()
+text = run(data, expected=1)
+check("ready.xml" in text and order(data) == [], "Missing setup record did not fail before child launch")
+check("ready.xml" in (data / "logs/startup-error.log").read_text(), "Early failure was not saved")
+check("Startup failed" in (data / "logs/launch-progress.log").read_text(), "Report still ends at Checking game files")
+data, content = data_for("bad-prepared-image")
+(content / "analysis/main.bin").write_bytes(b"bad")
+text = run(data, expected=1)
+check("main.bin size or hash" in text and order(data) == [], "Bad image was not identified before precompilation")
+check("main.bin size or hash" in (data / "logs/startup-error.log").read_text(), "Bad-image reason was lost")
+data, _ = data_for("skipped-easy-setup")
+env = os.environ.copy()
+env["RECOMPLAUNCHER_DATA"] = str(data)
+env["SP2_LAUNCH_PROGRESS"] = "0"
+p = subprocess.run([str(helper)], env=env, capture_output=True, text=True, encoding="utf-8", timeout=10)
+check(p.returncode == 1 and "Complete Easy Setup" in p.stderr, "No-argument launch did not explain Easy Setup")
+check(order(data) == [], "Skipped setup launched a compiler or game child")
+check(not (data / "launcher/settings.xml").exists(), "Legacy launcher preferences were initialized")
+check("Complete Easy Setup" in (data / "logs/startup-error.log").read_text(), "Skipped setup error was not saved")
+run(data, mode="--render-preview", expected=1)
+check(order(data) == [], "Legacy UI argument reached a launcher window")
+data, _ = data_for("fsr-and-aspect")
+run(data)
+before = order(data)
+values = (data / "memory-environment.txt").read_text()
+check("NX_FSR=0" in values and "NX_PRESENT_ASPECT=16:9" in values, "Default scaling/aspect incorrect")
+run(data, options=("--fsr=1", "--render-resolution=720"))
+check(order(data) == before + ["game"], "FSR/render size invalidated shader preparation")
+values = (data / "memory-environment.txt").read_text()
+check("NX_FSR=1" in values and "NX_SP2_RENDER_HEIGHT=\n" in values, "Saved experimental resolution override was not removed")
+check("NX_DISABLE_DYNAMIC_RESOLUTION=1" in values, "FSR changed dynamic resolution default")
+os.environ["NX_SP2_RENDER_HEIGHT"]="720"
+for stale_height in ("720", "900", "1080"):
+    before = order(data)
+    output=run(data, options=("--fsr=1", "--render-resolution="+stale_height))
+    check("using the game's original dimensions" in output, "Ignored resolution option had no explanation")
+    values=(data / "memory-environment.txt").read_text()
+    check("NX_SP2_RENDER_HEIGHT=\n" in values, "Inherited render-size override reached the game")
+    check(order(data)==before+["game"], "Removing stale resolution choice rebuilt shaders")
+del os.environ["NX_SP2_RENDER_HEIGHT"]
+run(data, options=("--ultrawide=1", "--fsr=1", "--render-resolution=900"))
+check("NX_PRESENT_ASPECT=43:18" in (data / "memory-environment.txt").read_text(), "Ultrawide presentation aspect lost")
+run(data, options=("--render-resolution=invalid",), expected=1)
+run(data, options=("--fsr=invalid",), expected=1)
+data, _=data_for("graphics-and-timing")
+run(data)
+def environment():
+    return dict(line.split("=",1) for line in (data/"memory-environment.txt").read_text().splitlines())
+values=environment()
+check(values['NX_SP2_RES_2580']=='1' and values['NX_SP2_LOD_MOD']=='1','Enhanced default changed')
+check(values['NX_FRAME_SAMPLE_LIMIT']=='16384' and values['NX_CPU_REPLAY_PROFILE']=='0','Timing default is not bounded/lightweight')
+check(values['NX_FRAME_CSV']==str(data/'logs/performance-frames.csv'),'Recording escaped the data logs folder')
+check(values['NX_GPU_PROFILE']=='' and values['NX_RENDER_STATS']=='','Timing enabled intrusive GPU/verbose profiling')
+before=order(data)
+os.environ['NX_SP2_RES_2580']='1';os.environ['NX_SP2_LOD_MOD']='1';os.environ['NX_FRAME_CSV']='stale.csv';os.environ['NX_CPU_REPLAY_PROFILE']='1'
+run(data,options=("--graphics-preset=performance","--renderer-profile=off"))
+values=environment()
+check(values['NX_SP2_RES_2580']=='0' and values['NX_SP2_LOD_MOD']=='0','Performance did not disable both forced mods')
+check(values['NX_FRAME_CSV']=='' and values['NX_FRAME_SAMPLE_LIMIT']=='' and values['NX_CPU_REPLAY_PROFILE']=='0','Off inherited stale recording settings')
+check(values['NX_DISABLE_DYNAMIC_RESOLUTION']=='1' and values['NX_PRESENT_ASPECT']=='16:9','Preset changed dynamic resolution/aspect')
+check(order(data)==before+['game'],'Preset/recording change rebuilt prepared shaders')
+for key in ('NX_SP2_RES_2580','NX_SP2_LOD_MOD','NX_FRAME_CSV','NX_CPU_REPLAY_PROFILE'):del os.environ[key]
+run(data,options=("--graphics-preset=performance","--renderer-profile=detailed","--ultrawide=1","--fsr=1"))
+values=environment()
+check(values['NX_CPU_REPLAY_PROFILE']=='1' and values['NX_FRAME_CSV']!='','Detailed recording not enabled')
+check(values['NX_PRESENT_ASPECT']=='43:18' and values['NX_FSR']=='1' and values['NX_SP2_RES_2580']=='0','Preset overrode separate display settings')
+capture=data/'logs/performance-frames.csv';capture.write_text('previous run')
+run(data,mode='--integration-check')
+check(capture.read_text()=='previous run','Read-only integration check rotated a capture')
+run(data)
+check(not capture.exists() and Path(str(capture)+'.prev').read_text()=='previous run','Previous capture not preserved before gameplay')
+run(data,options=("--graphics-preset=invalid",),expected=1)
+run(data,options=("--renderer-profile=invalid",),expected=1)
+# Coherent game-native 720p profile; preserve display size, timing, guards and cache.
+data, _ = data_for("native-handheld-profile")
+run(data)
+values = environment()
+check(values['NX_HANDHELD']=='' and values['NX_SP2_RES_2580']=='1', 'Native rendering defaults changed')
+check(values['NX_TEMPORAL_AUDIT_PATH']=='', 'Temporal research capture enabled by default')
+previous=order(data)
+pack=data/'cache/spirv/prepared-v1.pack'; pack_stamp=pack.stat().st_mtime_ns
+run(data,options=("--render-mode=handheld","--fsr=1","--temporal-audit=1"))
+values=environment()
+check(values['NX_HANDHELD']=='1' and values['NX_SP2_RES_2580']=='0', 'Handheld profile retained conflicting docked width patch')
+check(values['NX_SP2_LOD_MOD']=='1' and values['NX_FSR']=='1', 'Handheld mode changed independent filtering/upscaling choices')
+check(values['NX_RENDER_RES']=='' and values['NX_SP2_RENDER_HEIGHT']=='', 'Handheld mode used an isolated dimension override')
+check(values['NX_DISABLE_DYNAMIC_RESOLUTION']=='1' and values['NX_PRESENT_ASPECT']=='16:9', 'Handheld mode changed timing/display defaults')
+check(values['NX_MEM_LIMIT_GB']=='10' and values['NX_MIN_FREE_GB']=='0', 'Handheld mode changed explicitly selected memory guards')
+check(values['NX_TEMPORAL_AUDIT_PATH']==str(data/'logs/temporal-inputs.csv'), 'Research capture escaped portable logs')
+check(order(data)==previous+['game'] and pack.stat().st_mtime_ns==pack_stamp, 'Render profile rebuilt prepared shaders/pack')
+capture=data/'logs/temporal-inputs.csv';capture.write_text('previous inventory')
+run(data,mode='--integration-check',options=("--temporal-audit=1",))
+check(capture.read_text()=='previous inventory', 'Integration check rotated the research inventory')
+run(data,options=("--temporal-audit=1",))
+check(not capture.exists() and Path(str(capture)+'.prev').read_text()=='previous inventory', 'Research inventory was not preserved at next gameplay launch')
+os.environ['NX_HANDHELD']='1';os.environ['NX_RENDER_RES']='320x180';os.environ['NX_TEMPORAL_AUDIT_PATH']='stale'
+run(data,options=("--render-mode=native",))
+values=environment()
+check(values['NX_HANDHELD']=='' and values['NX_RENDER_RES']=='' and values['NX_TEMPORAL_AUDIT_PATH']=='', 'Native profile inherited stale diagnostic mode')
+for key in ('NX_HANDHELD','NX_RENDER_RES','NX_TEMPORAL_AUDIT_PATH'):del os.environ[key]
+run(data,options=("--render-mode=invalid",),expected=1)
+run(data,options=("--temporal-audit=invalid",),expected=1)
+# Descriptor research must remain explicit, inherit no stale mode and reuse cache.
+data, _ = data_for("descriptor-input-validation")
+os.environ['NX_DESCRIPTOR_INPUT_MEMO']='validate'
+run(data)
+check(environment()['NX_DESCRIPTOR_INPUT_MEMO']=='', 'Descriptor research inherited into default play')
+previous=order(data)
+pack=data/'cache/spirv/prepared-v1.pack'; pack_stamp=pack.stat().st_mtime_ns
+run(data,options=("--descriptor-memo=validate",))
+check(environment()['NX_DESCRIPTOR_INPUT_MEMO']=='validate', 'Explicit descriptor validation missing')
+check(order(data)==previous+['game'] and pack.stat().st_mtime_ns==pack_stamp, 'Descriptor research rebuilt compatible shaders/pack')
+run(data,options=("--descriptor-memo=off",))
+check(environment()['NX_DESCRIPTOR_INPUT_MEMO']=='', 'Descriptor validation could not be disabled')
+run(data,options=("--descriptor-memo=reuse",),expected=1)
+del os.environ['NX_DESCRIPTOR_INPUT_MEMO']
+# Tutorial skipping is opt-in, cannot inherit an old shell override, and does
+# not change shader compatibility or the existing prepared-cache receipt.
+data, _ = data_for("tutorial-option")
+os.environ['NX_SKIP_TUTORIAL']='1'
+run(data)
+check(environment()['NX_SKIP_TUTORIAL']=='0', 'Default tutorial skip inherited from environment')
+pack=data/'cache/spirv/prepared-v1.pack';stamp=pack.stat().st_mtime_ns
+previous=order(data)
+run(data,options=("--skip-tutorial=1",))
+check(environment()['NX_SKIP_TUTORIAL']=='1', 'Explicit tutorial skip was not forwarded')
+check(order(data)==previous+['game'] and pack.stat().st_mtime_ns==stamp, 'Tutorial option invalidated shader preparation')
+run(data,options=("--skip-tutorial=0",))
+check(environment()['NX_SKIP_TUTORIAL']=='0', 'Tutorial skip could not be disabled')
+run(data,options=("--skip-tutorial=invalid",),expected=1)
+del os.environ['NX_SKIP_TUTORIAL']
 report = {"checks": checks, "result": "PASS", "gameplay_started": False, "evidence": str(root)}
 (root / "results.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
 print(json.dumps(report, indent=2))

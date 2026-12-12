@@ -1,12 +1,38 @@
-# Splatoon 2 Recompiled v1.0.5 — Windows x64
+# Splatoon 2 Recompiled v1.0.6 — Windows x64
 
-This PC release v1.0.5 requires USA game v5.5.2. It remains experimental. Gameplay still has performance and
+This PC build v1.0.6 requires USA game v5.5.2. It remains experimental. Gameplay still has performance and
 rendering limitations; a steady 60 FPS is not established.
+
+The local v1.0.6 performance update enables the tested renderer cache defaults
+and faster large-buffer uploads through normal Play. The manual same-build
+comparison on the test PC recorded about 8% higher FPS in comparable stage
+samples; results vary by scene and hardware. Existing graphics choices and
+prepared shaders are preserved. This update is in release preparation and remains unreleased.
+
+The local helper also enables conservative bounds for upload-cache invalidation
+scans. Streaming copies retain the 64 KiB threshold after gameplay comparisons;
+the experimental page-based uniform tracking is not included.
+
+Normal Play now reuses a uniform buffer when a CPU update leaves the affected
+bytes unchanged. To compare with the earlier behavior, pass
+`--revalidate-uploads=0` to the helper. This leaves streaming copies enabled.
+
+Normal Play also skips unnecessary command list scans when leaving a stage.
+To compare with the original cleanup behavior, pass `--kept-storage-pages=0`
+to the helper. Existing saves and shader preparation records remain compatible.
+
+Stage exits also reuse already unbound image allocations within the existing
+128 MiB idle cache. To use the earlier image cleanup behavior, pass
+`--image-retirement=0` to the helper. Prepared shaders remain compatible.
 
 ## Tested PC
 
 The development build has been tested on this PC. These are the test machine's
 specifications, not established minimum requirements or a guarantee of 60 FPS.
+
+**Gameplay on AMD Radeon GPUs has not been tested.** The tested rendering device
+is the NVIDIA GPU below. The AMD CPU and integrated Radeon in this PC do not
+establish AMD GPU compatibility.
 
 | Component | Tested hardware / software |
 | --- | --- |
@@ -20,7 +46,23 @@ specifications, not established minimum requirements or a guarantee of 60 FPS.
 Dynamic resolution and ultrawide default off. Gameplay performance varies by
 scene; a steady 60 FPS has not been established. Hardware queried on 2026-12-03.
 
+The local v1.0.6 build adds an optional **Performance** graphics preset and bounded
+renderer timing capture. Timing recording is enabled by default; close normally
+to save `recompdata/logs/performance-frames.csv`. See
+[heavy-stage profiling](RENDERER-PERFORMANCE.md) for settings and limitations.
+
+Prepared shaders are consolidated once into an indexed, memory-mapped cache to
+reduce repeated HDD file opens during pre-title loading. The cancellable first
+pass can take several minutes and needs extra disk space (about 2 GiB for the
+development cache). Later launches reuse its small completion receipt. See
+[indexed shader storage](INDEXED-SHADER-CACHE.md).
+
 ## RecompLauncher version compatibility
+
+For lower-resolution rendering, **Display → Internal rendering** now offers an
+experimental game-native 720p handheld profile. Native docked remains the default.
+Pair 720p with FSR 1 for a larger output display. Gameplay/FPS verification is
+pending; see [720p and DLSS research](TEMPORAL-UPSCALING.md).
 
 The manifest requires **RecompLauncher 0.95.0-beta.1 or newer** and asks for
 Switch key files per game. Update older launchers before adding this build.
@@ -43,12 +85,12 @@ Open **Game Settings** in RecompLauncher and scroll to **Controls**. Press a key
 chip to rebind an action, use **+** to add another key, or clear a chip to remove
 it. Up to four keyboard keys or mouse buttons can be assigned to each action.
 Clearing every chip unbinds the action. **Reset to Default** restores the defaults.
-F1, F3 and F11 remain reserved for mouse lock, overlay and fullscreen. Mouse-wheel
+F3 and F11 remain reserved for overlay and fullscreen; F1 is available for game bindings. Mouse-wheel
 bindings are not supported by this runtime.
 
 Bindings are saved in `recompdata/controls.json` and loaded on every start; they
 are translated into the runtime's `NX_BIND_*` settings. The separate
-`sp2recomp-RecompLauncher.exe` handles setup and Play. The original
+`sp2recomp-helper.exe` handles setup and Play. The original
 `sp2recomp-Launcher.exe` is kept intact with its own preferences.
 
 When no portable input file exists, setup migrates input mappings from this
@@ -83,7 +125,9 @@ commit or below 2 GiB free system RAM.
 Dynamic resolution and ultrawide start **off**. Change them in RecompLauncher's
 settings. Big Picture starts fullscreen unless Window mode overrides it.
 WASD moves, F confirms, Space jumps, Shift swims, and left mouse shoots.
-F1 locks the mouse, F3 toggles the overlay, and F11 toggles fullscreen.
+Mouse aim locks automatically while the game is focused. Alt-Tab releases it;
+returning to the game locks it again. Ctrl+F3 releases it for the settings panel
+and closing the panel restores it. F3 toggles the overlay; F11 toggles fullscreen.
 Switch Pro buttons, sticks and gyro are available through SDL3.
 
 Everything made by this integration stays in `recompdata`: saves in `saves`,
@@ -100,7 +144,7 @@ Run **Prepare Shaders.cmd** in the release folder to prepare without gameplay.
 The ZIP includes this tool, not a prebuilt shader cache. Shader preparation
 cannot cover every runtime shader or GPU-specific pipeline state.
 
-The separate `sp2recomp-RecompLauncher.exe` opens its own branded window without
+The separate `sp2recomp-helper.exe` opens its own branded window without
 arguments. It keeps separate preferences under `recompdata/launcher` and does not
 replace or import settings from `sp2recomp-Launcher.exe`. Its builder is
 `tools/windows/build-recomplauncher.ps1`. Its **Import

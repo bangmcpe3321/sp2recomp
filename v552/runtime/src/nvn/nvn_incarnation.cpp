@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "nvn.h"
+#include "history_position_cache.h"
 
 namespace nx::nvn {
 
@@ -77,18 +78,31 @@ namespace {
 // (pool, id) -> (epoch of the change, the entry before it), in epoch order. Under objects_lock.
 std::map<std::pair<uint64_t, uint32_t>, std::vector<std::pair<uint64_t, PoolEntry>>> g_pool_changes;
 std::atomic<uint64_t> g_pool_old{0};
+HistoryLookupEpochs g_pool_position_epochs,g_sampler_position_epochs;
+std::atomic<uint64_t> g_history_position_hits{0},g_history_position_misses{0};
+template<class History>const typename History::mapped_type* history_position(History& map,uint64_t pool,uint32_t id,const HistoryLookupEpochs& epochs){
+    if(!history_position_lookup_on()){auto it=map.find({pool,id});return it==map.end()?nullptr:&it->second;}
+    static thread_local HistoryPositionCache<typename History::mapped_type> positions;
+    const typename History::mapped_type* value=nullptr;
+    if(positions.find(pool,id,epochs,value)){g_history_position_hits.fetch_add(1,std::memory_order_relaxed);return value;}
+    g_history_position_misses.fetch_add(1,std::memory_order_relaxed);
+    auto it=map.find({pool,id});value=it==map.end()?nullptr:&it->second;
+    positions.store(pool,id,epochs,value);return value;
+}
 }  // namespace
 
 void note_pool_change(uint64_t pool, uint32_t id, const PoolEntry& before) {
     if (texture_race_old()) return;
-    g_pool_changes[{pool, id}].push_back({g_epoch.fetch_add(1, std::memory_order_acq_rel) + 1, before});
+    auto [at,inserted]=g_pool_changes.try_emplace({pool,id});
+    if(inserted&&history_position_lookup_on())g_pool_position_epochs.changed(pool,id);
+    at->second.push_back({g_epoch.fetch_add(1, std::memory_order_acq_rel) + 1, before});
 }
 
 bool pool_entry_at(uint64_t pool, uint32_t id, uint64_t mark, PoolEntry& out) {
     if (!mark || g_pool_changes.empty()) return false;
-    auto h = g_pool_changes.find({pool, id});
-    if (h == g_pool_changes.end()) return false;
-    for (auto& [epoch, entry] : h->second)
+    const auto* history=history_position(g_pool_changes,pool,id,g_pool_position_epochs);
+    if (!history) return false;
+    for (auto& [epoch, entry] : *history)
         if (epoch > mark) {
             out = entry;
             uint64_t n = g_pool_old.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -105,27 +119,37 @@ std::map<std::pair<uint64_t, uint32_t>, std::vector<std::pair<uint64_t, SamplerS
 
 void note_sampler_change(uint64_t pool, uint32_t id, const SamplerSlot& before) {
     if (texture_race_old()) return;
-    g_sampler_changes[{pool, id}].push_back({g_epoch.fetch_add(1, std::memory_order_acq_rel) + 1, before});
+    auto [at,inserted]=g_sampler_changes.try_emplace({pool,id});
+    if(inserted&&history_position_lookup_on())g_sampler_position_epochs.changed(pool,id);
+    at->second.push_back({g_epoch.fetch_add(1, std::memory_order_acq_rel) + 1, before});
 }
 
 bool sampler_entry_at(uint64_t pool, uint32_t id, uint64_t mark, SamplerSlot& out) {
     if (!mark || g_sampler_changes.empty()) return false;
-    auto h = g_sampler_changes.find({pool, id});
-    if (h == g_sampler_changes.end()) return false;
-    for (auto& [epoch, entry] : h->second)
+    const auto* history=history_position(g_sampler_changes,pool,id,g_sampler_position_epochs);
+    if (!history) return false;
+    for (auto& [epoch, entry] : *history)
         if (epoch > mark) return out = entry, true;
     return false;
 }
 
 void purge_incarnations(uint64_t upto) {
-    auto trim = [upto](auto& map) {
+    auto trim = [upto](auto& map,auto removed) {
         for (auto it = map.begin(); it != map.end();) {
             auto& v = it->second;
             v.erase(std::remove_if(v.begin(), v.end(), [upto](auto& r) { return r.first <= upto; }), v.end());
-            it = v.empty() ? map.erase(it) : std::next(it);
+            if(v.empty()){removed(it->first);it=map.erase(it);}else ++it;
         }
     };
-    trim(g_retired), trim(g_pool_changes), trim(g_sampler_changes);
+    trim(g_retired,[](auto){});
+    trim(g_pool_changes,[](const auto& key){if(history_position_lookup_on())g_pool_position_epochs.changed(key.first,key.second);});
+    trim(g_sampler_changes,[](const auto& key){if(history_position_lookup_on())g_sampler_position_epochs.changed(key.first,key.second);});
+}
+
+void history_position_lookup_log(){
+    if(history_position_lookup_on())log("nvn: history position cache: %llu hits, %llu map fallbacks; %zu version bytes fixed, %zu position bytes per resolving thread; record insertion/erase invalidation, current mark/vector scan and live fallback retained",
+        (unsigned long long)g_history_position_hits.load(),(unsigned long long)g_history_position_misses.load(),sizeof(g_pool_position_epochs)+sizeof(g_sampler_position_epochs),
+        sizeof(HistoryPositionCache<decltype(g_pool_changes)::mapped_type>)+sizeof(HistoryPositionCache<decltype(g_sampler_changes)::mapped_type>));
 }
 
 namespace {

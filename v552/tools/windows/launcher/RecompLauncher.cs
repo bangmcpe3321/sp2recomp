@@ -16,7 +16,7 @@ namespace Sp2Recomp.Launcher {
     public static class RecompLauncher {
         const int SetupVersion=1;
         static readonly string Install=Path.GetDirectoryName(Program.Self);
-        static readonly HashSet<string> Flags=new HashSet<string>(new[]{"game","update","dlc1","dlc2","prod-keys","title-keys","data","hactool","fullscreen","fps-overlay","switch-pro","mouse-gyro","fixed-resolution","ultrawide","language","memory-profile","free-ram-floor"});
+        static readonly HashSet<string> Flags=new HashSet<string>(new[]{"game","update","dlc1","dlc2","prod-keys","title-keys","data","hactool","fullscreen","fps-overlay","switch-pro","mouse-gyro","fixed-resolution","ultrawide","language","memory-profile","free-ram-floor","memory-report","fsr","render-resolution","render-mode","temporal-audit","graphics-preset","renderer-profile","descriptor-memo","skip-tutorial","stream-uploads","revalidate-uploads","kept-storage-pages","image-retirement"});
         static Dictionary<string,string> Parse(string[] args) {
             var result=new Dictionary<string,string>(StringComparer.Ordinal);
             for(int i=1;i<args.Length;i++) {
@@ -63,15 +63,39 @@ namespace Sp2Recomp.Launcher {
             string path=Path.Combine(data,"game",state.Content);Development.Plain(path);return path;
         }
         static bool Valid(string data,SetupState state) {
+            string reason;return Valid(data,state,out reason);
+        }
+        static bool Valid(string data,SetupState state,out string reason) {
+            reason="";
             try {
-                string root=Content(data,state);if(state.Manifest!=Development.Hash(ManifestPath)||!Directory.Exists(Path.Combine(root,"extract","romfs")))return false;
-                var expected=Manifest();if(expected.Main.BuildId!=Development.Build)return false;
+                if(state==null)throw new IOException("Prepared setup record is missing or unreadable (ready.xml).");
+                string root=Content(data,state);
+                if(state.Manifest!=Development.Hash(ManifestPath))throw new IOException("Prepared setup record does not match modules.json.");
+                if(!Directory.Exists(Path.Combine(root,"extract","romfs")))throw new IOException("Prepared RomFS folder is missing.");
+                var expected=Manifest();
+                if(expected==null||expected.Main==null||expected.Sdk==null)throw new IOException("modules.json is missing main/sdk metadata.");
+                if(expected.Main.BuildId!=Development.Build)throw new IOException("modules.json is not for the supported USA v5.5.2 build.");
                 foreach(var entry in new[]{new{Name="main",Image=expected.Main},new{Name="sdk",Image=expected.Sdk}}) {
                     string path=Path.Combine(root,"analysis",entry.Name+".bin");Development.Plain(path);
-                    if(new FileInfo(path).Length!=entry.Image.ImageSize||Development.Hash(path)!=entry.Image.ImageHash)return false;
+                    if(new FileInfo(path).Length!=entry.Image.ImageSize||Development.Hash(path)!=entry.Image.ImageHash)throw new IOException("Prepared "+entry.Name+".bin size or hash does not match modules.json.");
                 }
                 return true;
-            }catch{return false;}
+            }catch(Exception e){reason=e.Message;return false;}
+        }
+        static void RequirePrepared(string data) {
+            string reason;
+            if(!Valid(data,State(data),out reason))throw new IOException("Set Up is required. "+reason+" Choose the USA v5.5.2 game files in RecompLauncher.");
+        }
+        static void RecordStartupError(string data,string message) {
+            if(string.IsNullOrEmpty(data))return;
+            try {
+                Development.Plain(data);string logs=Path.Combine(data,"logs");Directory.CreateDirectory(logs);Development.Plain(logs);
+                string error=Path.Combine(logs,"startup-error.log"),progress=Path.Combine(logs,"launch-progress.log");
+                if(File.Exists(error))Development.Plain(error);if(File.Exists(progress))Development.Plain(progress);
+                string line=message.Replace('\r',' ').Replace('\n',' ');
+                File.WriteAllText(error,DateTime.UtcNow.ToString("O",CultureInfo.InvariantCulture)+"\n"+line+"\n",new UTF8Encoding(false));
+                File.AppendAllText(progress,"0\tStartup failed\t0\t0\t"+line+"\n",new UTF8Encoding(false));
+            }catch{ /* The original error must still reach the launcher's stderr. */ }
         }
         static void CopyTree(string source,string target) {
             source=Path.GetFullPath(source).TrimEnd('\\');Development.Plain(source);
@@ -190,6 +214,16 @@ namespace Sp2Recomp.Launcher {
             string value=Get(o,name);if(value==null)return fallback;if(value!="0"&&value!="1")throw new IOException("Use 0 or 1 for --"+name);return value=="1";
         }
         public static ProcessStartInfo StartInfo(Dictionary<string,string> options,string data) {
+            string graphics=Get(options,"graphics-preset")??"enhanced";
+            string renderMode=Get(options,"render-mode")??"native";
+            if(renderMode!="native"&&renderMode!="handheld")throw new IOException("Use native or handheld for --render-mode.");
+            if(graphics!="enhanced"&&graphics!="performance")throw new IOException("Use enhanced or performance for --graphics-preset.");
+            string recording=Get(options,"renderer-profile")??"timing";
+            if(recording!="off"&&recording!="timing"&&recording!="detailed")throw new IOException("Use off, timing or detailed for --renderer-profile.");
+            string descriptorMemo=Get(options,"descriptor-memo")??"off";
+            if(descriptorMemo!="off"&&descriptorMemo!="validate")throw new IOException("Use off or validate for --descriptor-memo.");
+            string render=Get(options,"render-resolution")??"legacy";
+            if(render!="legacy"&&render!="720"&&render!="900"&&render!="1080")throw new IOException("Use legacy, 720, 900 or 1080 for --render-resolution.");
             string profile=Get(options,"memory-profile")??"standard";
             if(profile!="standard"&&profile!="low")throw new IOException("Use standard or low for --memory-profile.");
             string floor=Get(options,"free-ram-floor")??"auto";
@@ -198,19 +232,56 @@ namespace Sp2Recomp.Launcher {
             string language=Get(options,"language")??"en-US";
             if(!new[]{"en-US","fr-CA","es-419","ja","en-GB","fr","de","es","it","nl","ru"}.Contains(language))throw new IOException("Unsupported --language: "+language);
             var settings=new Settings{GameDirectory=Install,Executable="sp2-v552.exe",SwitchPro=Toggle(options,"switch-pro",true),MouseGyro=Toggle(options,"mouse-gyro",false),FpsOverlay=Toggle(options,"fps-overlay",true),FixedResolution=Toggle(options,"fixed-resolution",true),Ultrawide=Toggle(options,"ultrawide",false),Fullscreen=Toggle(options,"fullscreen",Environment.GetEnvironmentVariable("RECOMPLAUNCHER_MODE")=="bigpicture")};
+            settings.SkipTutorial=Toggle(options,"skip-tutorial",false);
             PortableControls.Apply(data,settings);
             var info=Game.StartInfo(settings);info.WorkingDirectory=Path.Combine(data,"cache");
+            info.EnvironmentVariables["NX_SP2_RES_2580"]=graphics=="enhanced"&&renderMode!="handheld"?"1":"0";
+            if(renderMode=="handheld")info.EnvironmentVariables["NX_HANDHELD"]="1";
+            else info.EnvironmentVariables.Remove("NX_HANDHELD");
+            info.EnvironmentVariables.Remove("NX_RENDER_RES");
+            info.EnvironmentVariables.Remove("NX_TEMPORAL_AUDIT_PATH");
+            info.EnvironmentVariables.Remove("NX_DESCRIPTOR_INPUT_MEMO");
+            if(descriptorMemo=="validate")info.EnvironmentVariables["NX_DESCRIPTOR_INPUT_MEMO"]="validate";
+            if(Toggle(options,"temporal-audit",false))info.EnvironmentVariables["NX_TEMPORAL_AUDIT_PATH"]=Path.Combine(data,"logs","temporal-inputs.csv");
+            Console.WriteLine("Render profile: "+(renderMode=="handheld"?"game-native handheld 720p (experimental)":"native docked")+"; simulation timing unchanged");
+            info.EnvironmentVariables["NX_SP2_LOD_MOD"]=graphics=="enhanced"?"1":"0";
             info.EnvironmentVariables["RECOMPLAUNCHER_DATA"]=data;
             info.EnvironmentVariables["NX_LANGUAGE"]=language;
+            info.EnvironmentVariables["NX_PRESENT_ASPECT"]=(settings.Ultrawide??false)?"43:18":"16:9";
+            info.EnvironmentVariables["NX_FSR"]=Toggle(options,"fsr",false)?"1":"0";
+            info.EnvironmentVariables["NX_PRESENT_PASS"]="1"; // live FSR toggles need the aspect-fit pass already present
+            // Accept saved experimental arguments from earlier local builds, but do not
+            // shrink only the docked-size getter: other render/UI coordinates stay native.
+            info.EnvironmentVariables.Remove("NX_SP2_RENDER_HEIGHT");
+            if(render!="legacy")Console.WriteLine("Fixed render resolution is unavailable; using the game's original dimensions to preserve the full picture.");
             info.EnvironmentVariables["NX_DATA_ROOT"]=Content(data,State(data));
             info.EnvironmentVariables["NX_SHADER_COMPILER_ROOT"]=Path.Combine(Install,"tools","shader-compiler");
             info.EnvironmentVariables["NX_LOG"]=Path.Combine(data,"logs","game.log");
             info.EnvironmentVariables["NX_MEM_LIMIT_GB"]="10";
             info.EnvironmentVariables["NX_MIN_FREE_GB"]=floor;
+            info.EnvironmentVariables["NX_MEMORY_REPORT"]=Toggle(options,"memory-report",false)?"1":"0";
             info.EnvironmentVariables.Remove("NX_DUMP_SHADER_MISSES");
             info.EnvironmentVariables["NX_SYNC_CHUNKS"]="1";
             info.EnvironmentVariables["NX_SUBMIT_CHUNK_DRAWS"]="150";
             foreach(var pair in new Dictionary<string,string>{{"NX_CPU_REPLAY_PROFILE","0"},{"NX_DYNAMIC_UBO","1"},{"NX_SHARE_PIPELINE_LAYOUTS","1"},{"NX_SHADER_INPUT_KEY","1"},{"NX_IMAGE_BACKING","1"},{"NX_IMAGE_RESIDENT_MB","1536"},{"NX_COMPACT_CMD_LISTS","1"},{"NX_KEEP_LISTS_MB","256"},{"NX_SHADER_MODULE_CAP","256"},{"NX_RING_CACHED","1"},{"NX_PIPELINED","0"}})info.EnvironmentVariables[pair.Key]=pair.Value;
+            // The local v1.0.6 renderer uses the correctness-tested candidate
+            // defaults. Preserve the player's display/input/memory selections.
+            foreach(var pair in new Dictionary<string,string>{{"NX_HOST_AES","1"},{"NX_MODULE_VARIANTS","1"},{"NX_STAGING_REUSE","1"},{"NX_IMAGE_CAPS_CACHE","1"},{"NX_IMAGE_ALLOCATION_REUSE","1"},{"NX_BUFFER_RANGE_FASTPATH","1"},{"NX_UPLOAD_LOOKUP_FASTPATH","1"},{"NX_UPLOAD_INVALIDATION_BOUNDS","1"},{"NX_UNIFORM_CACHE_LIFETIME","1"},{"NX_COMPACT_UNIFORMS","1"},{"NX_COMMAND_SNAPSHOT_CACHE","1"},{"NX_PREPARED_UPLOAD_LIFETIME","1"},{"NX_ASYNC_GPU","0"},{"NX_GPU_DRIVEN_SHARED","0"},{"NX_GPU_GENERATED_DRAWS","0"},{"NX_UNIFORM_HINT_ALTERNATES","0"},{"NX_COMPACT_STORAGE_READS","0"},{"NX_UPLOAD_POSITION_HINT","0"},{"NX_PARALLEL_UPLOAD_PREP","0"}})info.EnvironmentVariables[pair.Key]=pair.Value;
+            info.EnvironmentVariables["NX_HISTORY_POSITION_CACHE"]="0";
+            info.EnvironmentVariables["NX_KEPT_STORAGE_PAGES"]=Toggle(options,"kept-storage-pages",true)?"1":"0";
+            bool retireImages=Toggle(options,"image-retirement",true);
+            info.EnvironmentVariables["NX_RETIRE_SLICES"]=retireImages?"1":"0";
+            info.EnvironmentVariables["NX_RETIRE_SIZE_PRIORITY"]=retireImages?"1":"0";
+            info.EnvironmentVariables["NX_RETIRE_DETAIL"]="0";
+            info.EnvironmentVariables["NX_TRANSITION_TIMING"]="0";
+            info.EnvironmentVariables["NX_CPU_UPLOAD_REVALIDATION"]=Toggle(options,"revalidate-uploads",true)?"1":"0";
+            info.EnvironmentVariables["NX_STREAM_UPLOAD_COPY"]=Toggle(options,"stream-uploads",true)?"1":"0";
+            info.EnvironmentVariables["NX_STREAM_UPLOAD_MIN_KB"]="64";
+            if(recording!="off") {
+                info.EnvironmentVariables["NX_FRAME_CSV"]=Path.Combine(data,"logs","performance-frames.csv");
+                info.EnvironmentVariables["NX_FRAME_SAMPLE_LIMIT"]="16384";
+            }
+            info.EnvironmentVariables["NX_CPU_REPLAY_PROFILE"]=recording=="detailed"?"1":"0";
             if(profile=="low") {
                 info.EnvironmentVariables["NX_IMAGE_RESIDENT_MB"]="768";
                 info.EnvironmentVariables["NX_KEEP_LISTS_MB"]="64";
@@ -221,34 +292,51 @@ namespace Sp2Recomp.Launcher {
             return info;
         }
         public static int Run(string[] args) {
+            string errorData=null;
             try {
                 // A GUI-subsystem executable has no console code page. Use the
                 // launcher's redirected pipes directly instead of SetConsoleOutputCP.
                 Console.SetOut(new StreamWriter(Console.OpenStandardOutput(),new UTF8Encoding(false)){AutoFlush=true});
                 Console.SetError(new StreamWriter(Console.OpenStandardError(),new UTF8Encoding(false)){AutoFlush=true});
                 var options=Parse(args);string data=Data(options);
+                errorData=data;
+                if(args[0]=="--setup-required")throw new IOException("Complete Easy Setup in RecompLauncher using your USA v5.5.2 game files, then press Play. This package does not open a separate launcher window.");
+                if(args[0]!="--prepare"&&args[0]!="--play"&&args[0]!="--integration-check"&&args[0]!="--compile-shaders-only"&&args[0]!="--verify-shaders"&&args[0]!="--pack-shaders-only")throw new IOException("Unsupported launch mode. Complete Easy Setup in RecompLauncher, then press Play.");
                 if(args[0]=="--prepare")return Prepare(options,data);
                 if(args[0]=="--integration-check") {
-                    if(!Valid(data,State(data)))throw new IOException("Set Up is required. Choose the USA v5.5.2 game files in RecompLauncher.");
+                    RequirePrepared(data);
                     StartInfo(options,data); // retain saved input/settings validation
                     Console.WriteLine("Prepared content verified; data, logs, caches and saves stay under "+data);return 0;
                 }
                 using(var launch=new LaunchProgress(data,args[0]=="--verify-shaders")) {
                 launch.Update("Checking game files","Checking your prepared copy and saved settings...");
-                if(!Valid(data,State(data)))throw new IOException("Set Up is required. Choose the USA v5.5.2 game files in RecompLauncher.");
+                RequirePrepared(data);
                 Directory.CreateDirectory(Path.Combine(data,"logs"));Directory.CreateDirectory(Path.Combine(data,"cache"));Directory.CreateDirectory(Path.Combine(data,"saves"));
                 var info=StartInfo(options,data);
                 launch.Token.ThrowIfCancellationRequested();
-                Development.RequireMemory(Development.AvailableMemory(),Get(options,"memory-profile")??"standard",info.EnvironmentVariables["NX_MIN_FREE_GB"]);
+                if(args[0]!="--pack-shaders-only")Development.RequireMemory(Development.AvailableMemory(),Get(options,"memory-profile")??"standard",info.EnvironmentVariables["NX_MIN_FREE_GB"]);
                 using(var gate=new System.Threading.Mutex(false,Game.LockName(data)+".portable")) {
                 bool owns;try{owns=gate.WaitOne(0);}catch(System.Threading.AbandonedMutexException){owns=true;}
                 if(!owns)throw new IOException("The game or Set Up is already running for this data folder.");
                 try {
+                if(args[0]=="--pack-shaders-only")return ShaderCachePack.Ensure(info,launch)?0:1;
                 bool verify=args[0]=="--verify-shaders";
                 int prepared=PortablePreparation.Ensure(info,ManifestPath,s=>Console.WriteLine(s),launch,args[0]=="--compile-shaders-only"||verify,verify);
+                ShaderCachePack.Ensure(info,launch);
                 if(args[0]=="--compile-shaders-only"||verify)return prepared;
                 launch.Token.ThrowIfCancellationRequested();
                 launch.Update("Starting the game","Waiting for the game window to open...");
+                // Rotate only when starting gameplay, after preparation succeeded.
+                // Integration checks and shader-only preparation never touch captures.
+                foreach(string captureKey in new[]{"NX_FRAME_CSV","NX_TEMPORAL_AUDIT_PATH"}) {
+                string capture=info.EnvironmentVariables[captureKey];
+                if(!string.IsNullOrEmpty(capture)&&File.Exists(capture)) {
+                    string previous=capture+".prev";
+                    if(File.Exists(previous))File.Delete(previous);
+                    File.Move(capture,previous);
+                }
+                }
+                Console.WriteLine("Graphics preset: "+(Get(options,"graphics-preset")??"enhanced")+"; renderer recording: "+(Get(options,"renderer-profile")??"timing"));
                 using(var process=Process.Start(info)) {
                     process.OutputDataReceived+=delegate(object s,DataReceivedEventArgs e){if(e.Data!=null)Console.WriteLine(e.Data);};
                     process.ErrorDataReceived+=delegate(object s,DataReceivedEventArgs e){if(e.Data!=null)Console.Error.WriteLine(e.Data);};
@@ -267,7 +355,7 @@ namespace Sp2Recomp.Launcher {
                 }
                 }
             }catch(System.OperationCanceledException){Console.Error.WriteLine("Launch canceled. The game was not started or was closed during startup.");return 1;}
-            catch(Exception e){Console.Error.WriteLine(HactoolImport.Redact(e.Message));return 1;}
+            catch(Exception e){string message=HactoolImport.Redact(e.Message);RecordStartupError(errorData,message);Console.Error.WriteLine(message);return 1;}
         }
     }
     // RecompLauncher edits human-readable key names. The runtime takes Windows
@@ -308,7 +396,7 @@ namespace Sp2Recomp.Launcher {
                 if(!codes.Contains(code))codes.Add(code);
             }
             string result=string.Join(",",codes.Select(c=>c.ToString(CultureInfo.InvariantCulture)).ToArray());
-            if(!InputOptions.Valid(result))throw new IOException("Invalid input binding. Use up to four keys; F1, F3 and F11 are reserved for mouse lock, overlay and fullscreen.");
+            if(!InputOptions.Valid(result))throw new IOException("Invalid input binding. Use up to four keys; F3 and F11 are reserved for overlay and fullscreen.");
             return result;
         }
         public static string Display(string codes) {

@@ -120,7 +120,7 @@
   ],
   "start": {
     "program": [
-      "sp2recomp-RecompLauncher.exe"
+      "sp2recomp-helper.exe"
     ],
     "args": [
       "--play",
@@ -129,7 +129,7 @@
   },
   "prepare": {
     "program": [
-      "sp2recomp-RecompLauncher.exe"
+      "sp2recomp-helper.exe"
     ],
     "args": [
       "--prepare",
@@ -213,6 +213,134 @@
     "3": "The RAM guard stopped the game: private memory exceeded 10 GiB, or free system RAM fell below the selected floor."
   },
   "settings": [
+    {
+      "id": "render-mode",
+      "label": "Internal rendering",
+      "group": "Display",
+      "in": "args",
+      "help": "Native preserves the docked profile. Experimental 720p uses the game's complete handheld profile, including its render/UI sizing and crop; disables the forced 2580x1080 patch. Output window size and FSR are separate. Requires restart; gameplay/FPS verification pending.",
+      "choices": [
+        {
+          "label": "Native (default)",
+          "args": [
+            "--render-mode=native"
+          ]
+        },
+        {
+          "label": "720p handheld (experimental)",
+          "args": [
+            "--render-mode=handheld"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "graphics-preset",
+      "label": "Graphics preset",
+      "group": "Display",
+      "in": "args",
+      "help": "Enhanced keeps the existing 2580x1080 and sharper mipmap/16x filtering mods. Performance disables both and uses original game sizing/filtering. Aspect ratio, dynamic resolution and FSR remain independent. Requires a restart; FPS gains are not yet measured.",
+      "choices": [
+        {
+          "label": "Enhanced (existing behavior)",
+          "args": [
+            "--graphics-preset=enhanced"
+          ]
+        },
+        {
+          "label": "Performance (original visuals)",
+          "args": [
+            "--graphics-preset=performance"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "renderer-profile",
+      "label": "Renderer recording",
+      "group": "Diagnostics",
+      "in": "args",
+      "help": "Timing keeps the latest 16,384 frame intervals (under 2 MiB), writing performance-frames.csv on normal exit. It also logs coarse host replay/fence times. Detailed adds sampled CPU categories and may affect performance. Includes loading and menus; no GPU timestamp queries.",
+      "choices": [
+        {
+          "label": "Timing",
+          "args": [
+            "--renderer-profile=timing"
+          ]
+        },
+        {
+          "label": "Off",
+          "args": [
+            "--renderer-profile=off"
+          ]
+        },
+        {
+          "label": "Detailed (short diagnosis)",
+          "args": [
+            "--renderer-profile=detailed"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "descriptor-memo",
+      "label": "Descriptor input validation",
+      "group": "Diagnostics",
+      "in": "args",
+      "help": "Research mode compares consecutive eligible graphics buffer descriptors while still executing all original buffer and texture work. Logs candidate, equal and mismatch counters in game.log. No reuse or FPS boost is enabled. Leave Off for normal play.",
+      "choices": [
+        {
+          "label": "Off",
+          "args": ["--descriptor-memo=off"]
+        },
+        {
+          "label": "Validate (research)",
+          "args": ["--descriptor-memo=validate"]
+        }
+      ]
+    },
+    {
+      "id": "temporal-audit",
+      "label": "Temporal input inventory",
+      "group": "Diagnostics",
+      "in": "args",
+      "help": "Research capture for future temporal upscaling. Samples one frame every 120, retains up to 2,048 image/view uses with latest representative shader/pass metadata, and writes temporal-inputs.csv on normal close. Does not enable DLSS or verify motion vectors. Leave Off for normal play and FPS comparisons.",
+      "choices": [
+        {
+          "label": "Off",
+          "args": [
+            "--temporal-audit=0"
+          ]
+        },
+        {
+          "label": "Record (research)",
+          "args": [
+            "--temporal-audit=1"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "fsr",
+      "label": "FSR 1 upscaling",
+      "group": "Display",
+      "in": "args",
+      "help": "Upscales the composed game image with EASU and RCAS sharpening when the display picture is larger than the source. Keeps the game's original rendering dimensions. Can also be toggled with Ctrl+F3 during play.",
+      "choices": [
+        {
+          "label": "Off",
+          "args": [
+            "--fsr=0"
+          ]
+        },
+        {
+          "label": "On",
+          "args": [
+            "--fsr=1"
+          ]
+        }
+      ]
+    },
     {
       "id": "memory-profile",
       "label": "Memory preset",
@@ -340,6 +468,17 @@
             "--language=ru"
           ]
         }
+      ]
+    },
+    {
+      "id": "skip-tutorial",
+      "label": "Skip opening tutorial",
+      "group": "General",
+      "in": "args",
+      "help": "Off by default. Requires a verified save backup; otherwise the tutorial runs normally.",
+      "choices": [
+        {"label": "Off", "args": ["--skip-tutorial=0"]},
+        {"label": "On", "args": ["--skip-tutorial=1"]}
       ]
     },
     {
@@ -477,7 +616,7 @@
       "label": "Keyboard and mouse bindings",
       "group": "Controls",
       "in": "controls",
-      "help": "Keyboard and mouse buttons; F1, F3 and F11 are reserved. Mouse-wheel bindings are unsupported.",
+      "help": "Keyboard and mouse buttons; F3 and F11 are reserved; F1 is available for game bindings. Mouse-wheel bindings are unsupported.",
       "bindings": {
         "separator": "|",
         "max": 4,

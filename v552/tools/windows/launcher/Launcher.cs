@@ -27,6 +27,7 @@ namespace Sp2Recomp.Launcher {
         [DataMember] public bool FpsOverlay = true;
         [DataMember] public bool Fullscreen;
         [DataMember] public bool FixedResolution;
+        [DataMember] public bool SkipTutorial;
         [DataMember(EmitDefaultValue = false)] public bool? Ultrawide; // absent legacy setting defaults to standard 16:9
         [DataMember] public int MemoryGB = 8;
         [DataMember(EmitDefaultValue = false)] public List<InputMapping> InputMappings;
@@ -114,6 +115,7 @@ namespace Sp2Recomp.Launcher {
             info.EnvironmentVariables["NX_FPS_OVERLAY"] = s.FpsOverlay ? "1" : "0";
             info.EnvironmentVariables["NX_FULLSCREEN"] = s.Fullscreen ? "1" : "0";
             info.EnvironmentVariables["NX_DISABLE_DYNAMIC_RESOLUTION"] = s.FixedResolution ? "1" : "0";
+            info.EnvironmentVariables["NX_SKIP_TUTORIAL"] = s.SkipTutorial ? "1" : "0";
             bool ultrawide = s.Ultrawide ?? false;
             info.EnvironmentVariables["NX_SP2_ULTRAWIDE"] = ultrawide ? "1" : "0";
             info.EnvironmentVariables["NX_RESOLUTION"] = ultrawide ? "2580x1080" : "1920x1080";
@@ -276,7 +278,7 @@ namespace Sp2Recomp.Launcher {
                 if (dialog.ShowDialog(window) != true) return;
                 settings.GameDirectory = Path.GetDirectoryName(dialog.FileName); settings.Executable = Path.GetFileName(dialog.FileName); Bind(); Save(); Refresh();
             };
-            foreach (string name in new[] { "ProControl", "MouseControl", "FpsControl", "FullscreenControl", "FixedControl", "UltrawideControl" }) {
+            foreach (string name in new[] { "ProControl", "MouseControl", "FpsControl", "FullscreenControl", "FixedControl", "UltrawideControl", "TutorialControl" }) {
                 Control<CheckBox>(name).Checked += Changed; Control<CheckBox>(name).Unchecked += Changed;
             }
             foreach (string name in new[] { "FolderControl", "ExeControl", "MemoryControl" }) Control<TextBox>(name).TextChanged += Changed;
@@ -299,6 +301,7 @@ namespace Sp2Recomp.Launcher {
             Control<CheckBox>("FullscreenControl").IsChecked = settings.Fullscreen;
             Control<CheckBox>("FixedControl").IsChecked = settings.FixedResolution;
             Control<CheckBox>("UltrawideControl").IsChecked = settings.Ultrawide ?? false;
+            Control<CheckBox>("TutorialControl").IsChecked = settings.SkipTutorial;
             RefreshBindings();
             loading = false;
         }
@@ -313,6 +316,7 @@ namespace Sp2Recomp.Launcher {
             settings.Fullscreen = Control<CheckBox>("FullscreenControl").IsChecked == true;
             settings.FixedResolution = Control<CheckBox>("FixedControl").IsChecked == true;
             settings.Ultrawide = Control<CheckBox>("UltrawideControl").IsChecked == true;
+            settings.SkipTutorial = Control<CheckBox>("TutorialControl").IsChecked == true;
             Save(); Refresh();
         }
         bool Save() {
@@ -361,7 +365,7 @@ namespace Sp2Recomp.Launcher {
         void CancelRecording() { recording = null; RefreshBindings(); Control<TextBlock>("BindingStatus").Text = "Select a binding to change it."; }
         void CaptureBinding(int code) {
             if (recording == null) return;
-            if (code < 1 || code > 254 || InputOptions.Reserved(code)) { Control<TextBlock>("BindingStatus").Text = "F1, F3 and F11 are launcher shortcuts. Choose another key, or Esc to cancel."; return; }
+            if (code < 1 || code > 254 || InputOptions.Reserved(code)) { Control<TextBlock>("BindingStatus").Text = "F3 and F11 are launcher shortcuts. Choose another key, or Esc to cancel."; return; }
             var action = recording; recording = null;
             InputOptions.Assign(settings,action.Action,code.ToString(CultureInfo.InvariantCulture)); RefreshBindings(); Save();
             var duplicates = InputOptions.All.Where(d=>d.Action!=action.Action && InputOptions.Codes(settings,d.Action).Split(',').Contains(code.ToString(CultureInfo.InvariantCulture))).Select(d=>d.Label).ToArray();

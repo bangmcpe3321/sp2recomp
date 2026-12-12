@@ -16,6 +16,7 @@ namespace {
 struct PagingContext {
     VkDevice device{};VkCommandPool pool{};VkCommandBuffer command{};VkFence fence{};
     VkBuffer buffer{};VkDeviceMemory memory{};uint8_t* mapped=nullptr;uint64_t capacity=0;
+    uint64_t last_use_ns=0;
     void clear(){
         if(!device)return;
         if(mapped)p_vkUnmapMemory(device,memory);
@@ -26,6 +27,7 @@ struct PagingContext {
         *this={};
     }
     bool prepare(uint64_t bytes){
+        last_use_ns=plat::monotonic_ns();
         if(!bytes||bytes>(64ull<<20))return false;
         if(!device){
             device=vk_device();
@@ -61,6 +63,11 @@ struct PagingContext {
         if(p_vkAllocateMemory(device,&mi,nullptr,&memory)!=VK_SUCCESS||p_vkBindBufferMemory(device,buffer,memory,0)!=VK_SUCCESS||
            p_vkMapMemory(device,memory,0,VK_WHOLE_SIZE,0,&ptr)!=VK_SUCCESS)return false;
         mapped=static_cast<uint8_t*>(ptr);capacity=size;return true;
+    }
+    uint64_t clear_if_idle(uint64_t now) {
+        if(!capacity||now<last_use_ns||now-last_use_ns<10'000'000'000ull)return 0;
+        const uint64_t released=capacity;
+        clear();return released;
     }
     bool begin(){
         if(p_vkResetCommandBuffer(command,0)!=VK_SUCCESS)return false;
@@ -214,7 +221,16 @@ bool queue_image_spill(const std::shared_ptr<GpuImage>& image){
     return true;
 }
 void poll_image_spill(uint64_t epoch){
-    auto& job=pending();if(!job.image)return;
+    auto& job=pending();
+    if(!job.image){
+        // Synchronous restores have completed their fence before returning.
+        // The async job releases its image only after the fence and disk writer
+        // are done, so neither mapped buffer can still be borrowed here.
+        const uint64_t now=plat::monotonic_ns();
+        const uint64_t released=job.readback.clear_if_idle(now)+context().clear_if_idle(now);
+        if(released)log("nvn/vk: released %llu MiB idle image paging scratch",(unsigned long long)(released>>20));
+        return;
+    }
     const uint64_t start=plat::monotonic_ns();
     struct Timer{PendingSpill& job;uint64_t start;~Timer(){job.foreground_peak_ns=std::max(job.foreground_peak_ns,plat::monotonic_ns()-start);}} timer{job,start};
     if(!job.writing){
@@ -280,8 +296,8 @@ bool restore_image_from_disk(GpuImage& image){
     const VkImageLayout layout=image.layout==VK_IMAGE_LAYOUT_UNDEFINED?VK_IMAGE_LAYOUT_GENERAL:image.layout;
     barrier(ctx.command,created,image.levels,image.layers,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,layout);
     if(!ctx.submit()){cleanup();return false;}
-    image.image=created;image.memory=memory;image.view=view;image.layout=layout;image.bytes=req.size;
-    g_image_live_bytes+=req.size;++g_image_live_count;image_stats_add(image.nvn_format,req.size);
+    image.image=created;image.memory=memory;image.view=view;image.layout=layout;image.bytes=image_allocation_bytes(memory,req.size);
+    g_image_live_bytes+=image.bytes;++g_image_live_count;image_stats_add(image.nvn_format,image.bytes);
     image.disk_backing.reset();++g_restores;g_paging_ns+=plat::monotonic_ns()-start;return true;
 }
 void image_paging_shutdown(){
@@ -302,5 +318,10 @@ void image_paging_log(){
     log("nvn/vk: async image backing: %llu queued, %llu committed, %llu canceled, %llu failed; foreground peak %.3f ms, worker peak %.3f ms; pending %u, staging %llu MiB",
         (unsigned long long)job.queued,(unsigned long long)job.committed,(unsigned long long)job.canceled,(unsigned long long)job.failed,
         double(job.foreground_peak_ns)/1e6,double(job.worker_peak_ns)/1e6,unsigned(bool(job.image)),(unsigned long long)(job.readback.capacity>>20));
+}
+void image_paging_memory_report(){
+    const auto& job=pending();
+    log("memory owners: paging scratch readback %llu KiB, restore %llu KiB, pending %u",
+        (unsigned long long)(job.readback.capacity>>10),(unsigned long long)(context().capacity>>10),unsigned(bool(job.image)));
 }
 } // namespace nx::nvn
