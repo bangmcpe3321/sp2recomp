@@ -3,6 +3,7 @@
 **English** · [Tiếng Việt](README_vi.md)
 
 <a href="https://recomplauncher.com/game/sp2recomp"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+[![Listed on PlayPorted](https://playported.com/badge.svg)](https://playported.com/ports/3672-splatoon-2/)
 
 A native **Splatoon 2** recompilation for Windows x64, using an NVN-on-Vulkan
 renderer. The v1.0.6 experimental release targets your own **USA game v5.5.2** copy, with
