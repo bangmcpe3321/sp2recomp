@@ -3,6 +3,7 @@
 [English](README.md) · **Tiếng Việt**
 
 <a href="https://recomplauncher.com/game/sp2recomp"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+[![Listed on PlayPorted](https://playported.com/badge.svg)](https://playported.com/ports/3672-splatoon-2/)
 
 Bản **Splatoon 2** được biên dịch lại để chạy trực tiếp trên Windows x64,
 dùng renderer NVN trên Vulkan. Bản phát triển PC **v1.0.6** sử dụng bản game
