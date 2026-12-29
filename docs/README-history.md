@@ -56,7 +56,7 @@ All **53 runtime regression groups** pass, and the launcher passes its real
 child-process/settings/input checks. These tests use the patched external runtime;
 the repository provides source helpers and original tooling, not a game executable,
 shader cache, extracted game assets, saves, or keys. Launcher image assets are
-supplied artwork; they are separate from the MIT-licensed source tooling.
+supplied artwork; they are separate from the GPL-3.0 source tooling.
 
 **5.5.2 / Octo Expansion is a separate experimental development copy.** A local
 check found and mounted the expansion, but rendered incorrectly and stopped with
@@ -1008,5 +1008,6 @@ obtained copy of the game.
 
 ## License
 
-Original tooling and notes in this repository are released under the MIT License.
+Original tooling and notes in this repository are released under the GNU General
+Public License v3.
 See [LICENSE](../LICENSE).
