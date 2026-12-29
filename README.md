@@ -77,7 +77,9 @@ PC do not establish AMD GPU compatibility.
 
 Use your own game dump. Game assets, keys and saves are not supplied. Splatoon 2
 and Nintendo Switch belong to Nintendo; this project is unaffiliated with Nintendo.
-Original tooling and notes use the [MIT license](LICENSE); the imported runtime
-and recompiler retain their [upstream MIT notice](v552/LICENSE-Wonder-MIT).
-Supplied launcher artwork is separate from the source-code license.
+The repository's original tooling and notes are licensed under the
+[GNU General Public License v3](LICENSE). The imported runtime and recompiler
+retain their [upstream MIT notice](v552/LICENSE-Wonder-MIT), and launcher
+components that provide their own license retain those terms. Supplied launcher
+artwork is separate from the source-code licenses.
 See the [research and contributor credits](docs/README-history.md#contributors).

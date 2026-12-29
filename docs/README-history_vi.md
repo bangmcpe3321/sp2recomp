@@ -687,5 +687,5 @@ sở hữu hợp pháp.
 
 ## Giấy phép
 
-Công cụ và ghi chú gốc trong kho này được phát hành theo MIT License.
+Công cụ và ghi chú gốc trong kho này được phát hành theo GNU General Public License v3.
 Xem [LICENSE](../LICENSE).

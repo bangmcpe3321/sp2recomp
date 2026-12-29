@@ -74,7 +74,9 @@ việc đã xác nhận khả năng tương thích GPU AMD.
 ## Giấy phép và đóng góp
 
 Bạn cần bản game tự dump. Không cung cấp dữ liệu game, khóa hoặc save. Dự án
-không liên kết với Nintendo. Xem [MIT](LICENSE),
-[giấy phép upstream](v552/LICENSE-Wonder-MIT) và
-[ghi nhận đóng góp](docs/README-history.md#contributors). Artwork của launcher
-không thuộc giấy phép source.
+không liên kết với Nintendo. Công cụ và ghi chú gốc trong kho này sử dụng
+[GNU General Public License v3](LICENSE). Runtime và recompiler được nhập
+giữ nguyên [giấy phép MIT upstream](v552/LICENSE-Wonder-MIT); các thành phần
+launcher có giấy phép riêng sẽ giữ nguyên điều khoản của chúng. Artwork của
+launcher không thuộc các giấy phép source. Xem
+[ghi nhận nghiên cứu và đóng góp](docs/README-history.md#contributors).
