@@ -257,7 +257,7 @@ namespace Sp2Recomp.Launcher {
             info.EnvironmentVariables["NX_DATA_ROOT"]=Content(data,State(data));
             info.EnvironmentVariables["NX_SHADER_COMPILER_ROOT"]=Path.Combine(Install,"tools","shader-compiler");
             info.EnvironmentVariables["NX_LOG"]=Path.Combine(data,"logs","game.log");
-            info.EnvironmentVariables["NX_MEM_LIMIT_GB"]="10";
+            info.EnvironmentVariables["NX_MEM_LIMIT_GB"]="16";
             info.EnvironmentVariables["NX_MIN_FREE_GB"]=floor;
             info.EnvironmentVariables["NX_MEMORY_REPORT"]=Toggle(options,"memory-report",false)?"1":"0";
             info.EnvironmentVariables.Remove("NX_DUMP_SHADER_MISSES");
@@ -326,6 +326,22 @@ namespace Sp2Recomp.Launcher {
                 if(args[0]=="--compile-shaders-only"||verify)return prepared;
                 launch.Token.ThrowIfCancellationRequested();
                 launch.Update("Starting the game","Waiting for the game window to open...");
+                string peer=Get(options,"lan-peer");
+                string onlineProvider=(Get(options,"online-provider")??"offline").ToLowerInvariant();
+                if(onlineProvider!="offline"&&onlineProvider!="openpak"&&onlineProvider!="rustendo")
+                    throw new IOException("Use offline, openpak or rustendo for --online-provider.");
+                info.EnvironmentVariables.Remove("NX_ONLINE_PROVIDER");
+                info.EnvironmentVariables.Remove("NX_OPENPAK");
+                info.EnvironmentVariables.Remove("NX_RUSTENDO");
+                if(peer!=null) {
+                    info.EnvironmentVariables["NX_LAN_PEER"]=peer;
+                } else if(onlineProvider=="openpak") {
+                    info.EnvironmentVariables["NX_ONLINE_PROVIDER"]="openpak";
+                    info.EnvironmentVariables["NX_OPENPAK"]="1";
+                } else if(onlineProvider=="rustendo") {
+                    info.EnvironmentVariables["NX_ONLINE_PROVIDER"]="rustendo";
+                    info.EnvironmentVariables["NX_RUSTENDO"]="1";
+                }
                 // Rotate only when starting gameplay, after preparation succeeded.
                 // Integration checks and shader-only preparation never touch captures.
                 foreach(string captureKey in new[]{"NX_FRAME_CSV","NX_TEMPORAL_AUDIT_PATH"}) {

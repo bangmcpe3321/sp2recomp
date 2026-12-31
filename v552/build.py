@@ -84,9 +84,10 @@ def main():
     response = OUT / 'link.rsp'
     response.write_text('\n'.join(objects))
     args = [str(CXX), '-o', str(ROOT / 'sp2-v552.exe'), f'@{response}',
-            '-lxaudio2_8', '-lxinput', '-ldbghelp', '-lole32', '-loleaut32', '-luuid',
+            '-lxaudio2_8', '-lxinput1_4', '-ldbghelp', '-lole32', '-loleaut32', '-luuid',
             '-luser32', '-lgdi32', '-lshell32', '-lshlwapi', '-ladvapi32', '-lws2_32',
-            '-lwinmm', '-lversion', '-static']
+            '-liphlpapi', '-lbcrypt', '-lwinmm', '-lversion',
+            '-lwinhttp', '-lcrypt32', '-lsecur32', '-static']
     with (OUT / 'link.log').open('w') as stream:
         subprocess.run(args, cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT, check=True)
     print(f'Built {ROOT / "sp2-v552.exe"}', flush=True)

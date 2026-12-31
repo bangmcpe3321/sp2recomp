@@ -8,7 +8,10 @@
 #include <nx/tutorial_skip.h>
 
 #include "kernel.h"
+#include "lan.h"
+#include "local_nex.h"
 #include "platform.h"
+#include "rustendo.h"
 
 extern const nx::ModuleInfo nx_module_main;
 extern const nx::ModuleInfo nx_module_sdk;
@@ -87,6 +90,9 @@ void boot() {
     memory_init();
     kernel_init();
     const ModuleInfo* mods[] = {&nx_module_main, &nx_module_sdk};
+    lan::install(std::getenv("NX_LAN_PEER"));
+    nx::local_nex::install(std::getenv("NX_LOCAL_NEX_SERVER"));
+    nx::rustendo::install();
     load_modules(mods, 2, plat::data_root() + "/analysis");
     uint32_t main_thread = create_main_thread(16ull << 20);
     CPU& c = current_cpu();
@@ -98,6 +104,7 @@ void boot() {
     uint64_t start = function(nx_module_sdk, "_ZN2nn4init5StartEmmPFvvES2_");
     log("entering nn::init::Start at %s", describe(start).c_str());
     call(c, start);
+    nx::rustendo::stop();
     log("returned from nn::init::Start");
 }
 
