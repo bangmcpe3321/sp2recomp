@@ -528,8 +528,10 @@ std::string canonical_origin(const ParsedUrl& u) {
 // ---- paths & DPAPI token storage --------------------------------------------
 
 std::string appdata_root_for(const ProviderSpec& spec) {
-    const char* ap = std::getenv("APPDATA");
-    if (ap && *ap) return std::string(ap) + "\\sp2recomp\\" + spec.appdata_subdir;
+    if (const char* rd = std::getenv("RECOMPLAUNCHER_DATA"); rd && *rd)
+        return std::string(rd) + "\\" + spec.appdata_subdir;
+    if (const char* ap = std::getenv("APPDATA"); ap && *ap)
+        return std::string(ap) + "\\sp2recomp\\" + spec.appdata_subdir;
     return plat::data_root() + "\\" + spec.appdata_subdir;
 }
 
