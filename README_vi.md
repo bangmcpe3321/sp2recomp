@@ -85,5 +85,16 @@ không liên kết với Nintendo. Công cụ và ghi chú gốc trong kho này 
 [GNU General Public License v3](LICENSE). Runtime và recompiler được nhập
 giữ nguyên [giấy phép MIT upstream](v552/LICENSE-Wonder-MIT); các thành phần
 launcher có giấy phép riêng sẽ giữ nguyên điều khoản của chúng. Artwork của
-launcher không thuộc các giấy phép source. Xem
-[ghi nhận nghiên cứu và đóng góp](docs/README-history.md#contributors).
+launcher không thuộc các giấy phép source.
+
+### Ghi nhận đóng góp
+
+- **[Azlekayn](https://github.com/azlekayn)** ([Inksplash2](https://github.com/azlekayn/Inksplash2)) — bản port Linux và Steam Deck, các bản sửa runtime/recompiler, công cụ input PC & input theo kịch bản, kiểm thử boot/tutorial, nghiên cứu Vulkan và mạng.
+- **[PintoBeanV](https://github.com/PintoBeanV/Splat2nRecomp)** (`Splat2nRecomp`, GPL-3.0) — công thức mouse gyro trục Z (`Rz(yaw)*Rx(pitch)` SixAxis trong `v552/runtime/src/mouse_gyro.h`) và bố cục ô `GambitPic.bffnt` cho biểu tượng nút PC.
+- **[OpenPak](https://openpak.org)** (**`tobagin`**) — hợp tác hỗ trợ chơi trực tuyến tùy chọn (`recomp-sp2`), OAuth 2.0 PKCE / BAAS / BCAT Recomp API, kiểm tra NAT hai IP và chơi chéo Legacy Pia/NEX với máy Switch.
+- **Runtime NVN/recompiler upstream** — static recompiler và renderer NVN trên Vulkan được nhập ([Giấy phép MIT](v552/LICENSE-Wonder-MIT)).
+- **[AMD FidelityFX SDK v1.1.4](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)** (Giấy phép MIT) — FSR 3.1 Optical Flow và Frame Interpolation (`FfxOpticalFlow` + `FfxFrameInterpolation`).
+- **[Kenney Input Prompts 1.5A](https://kenney.nl/assets/input-prompts)** (CC0 1.0) — bộ biểu tượng nút Keyboard & Mouse, Xbox và PlayStation.
+- **RecompLauncher**, **SDL3** và **zstd** — tích hợp launcher Windows, cửa sổ/input và nén dữ liệu.
+
+Xem thêm [lịch sử nghiên cứu và đóng góp](docs/README-history.md#contributors).

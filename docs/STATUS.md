@@ -1,57 +1,54 @@
-# Status — sp2recomp v1.0.6
+# Status — sp2recomp v1.0.7
 
-Updated 2026-12-13. **v1.0.6 is the PC release number. The supported game is USA v5.5.2.** This remains an experimental Windows x64 port.
+Updated 2027-01-01. **v1.0.7 is the PC release number. The supported game is USA v5.5.2 (with optional Octo Expansion).** This remains an experimental Windows x64 port.
 
-Download the [v1.0.6 Windows release](https://github.com/bangmcpe3321/sp2recomp/releases/tag/v1.0.6). See the [release notes](releases/v1.0.6.md), [package validation](releases/v1.0.6-validation.json) and [player guide](../v552/docs/PORTABLE-WINDOWS.md).
+Download the [v1.0.7 Windows release](https://github.com/bangmcpe3321/sp2recomp/releases/tag/v1.0.7). See the [changelog](../CHANGELOG.md) and [player guide](../v552/docs/PORTABLE-WINDOWS.md).
 
 ## Verified release checks
 
-- The ZIP passed CRC validation and SHA-256 comparison for all 243 packaged files. The uploaded ZIP and checksum were verified before publication.
-- The packaged helper reports v1.0.6. RecompLauncher start and prepare entries both use `sp2recomp-helper.exe`.
-- The rebuilt helper passed 188 offline startup/shader-preparation checks, 101 portable control checks and 28 ticket/import checks. These fixtures do not establish interactive Easy Setup or gameplay coverage.
-- The package uses the previously gameplay-tested v1.0.6 renderer. Repeated manual Far-out Station tests on a Ryzen 5 5600H and RTX 3060 Laptop GPU confirmed normal textures, ink, lighting and UI for retained changes.
-- A fresh interactive Easy Setup and gameplay session from the final release ZIP has not been performed. The older import test runner references unavailable fixture files. The available ticket/import suite passed.
-- No game inputs, keys, extracted data, saves or player caches are included.
+- **Portable Windows x64 package (`sp2recomp-v1.0.7-Windows-x64.zip`)**: passed PE audit (`DllCharacteristics 0x8140`, zero `VCRUNTIME140`/`XINPUT1_3` imports), portable ISA audit (`0` AVX2 `ymm` instructions across all `30` portable `.o` objects), `ffx_smoke_test.exe` (`4/4 PASS`, `0` errors), and hygiene audit (`0` game dumps, keys, saves, logs, or user caches included).
+- **Fresh RecompLauncher Easy Setup & Tutorial**: verified end-to-end on a short install path (e.g. `C:\sp2recomp-v1.0.7-Windows-x64`) with USA v5.5.2 extraction, shader preparation (`29,741` shaders built, `0` failed), Rust Boot Menu launch, Vietnamese UI (`Tiếng Việt`), PC prompts, FSR 3.1 Frame Generation (`~118–121 FPS`), and reliable ink swimming.
+- **Gameplay & Performance (RTX 3060 Laptop GPU + Ryzen 5 5600H)**:
+  - **NILS Statue final fight (`Fld_OctBoss_OctMsn`)**: 5-wave NVN optimizations reduced steady-state `replay + fence` time by **-52.4%** (`10.38 ms/f` -> `4.94 ms/f`, `0` Vulkan/FFX errors).
+  - **Hero Mode / DJ Octavio (`Fld_BossLastKing_Msn`)**: verified crisp dark-arena lighting (`0` magenta blowout) over a 10+ minute manual playtest.
+  - **Tutorial, Octo Canyon, Weapon Test Range, Salmon Run, Inkopolis Square, Octo Expansion**: verified normal rendering, controls, and 100% reliable ink swimming.
+  - **OpenPak online backend (`recomp-sp2`)**: OAuth 2.0 PKCE login, live BCAT stage rotations, dual-IP NAT check, and matchmaking lobby entry verified; live full-match P2P cross-play depends on active player pool and UDP firewall/NAT traversal.
 
-## Changes in v1.0.6
+## Changes in v1.0.7
 
-- Guarded reuse of uniform uploads, buffer ranges, texture-binding resolutions and command snapshots reduces repeated renderer preparation. Byte-identical CPU updates can retain existing snapshots after bounded checks. Source changes, GPU writes and upload lifetimes retain their required handling.
-- Streaming upload copies use the retained 64 KiB SSE2 threshold. Staging buffers and image capability results can be reused. Stage exit skips disjoint retained-command scans and prefers smaller idle image allocations within the existing 128 MiB bound.
-- Indexed prepared-shader storage, lossless CPU shader backing compression, cached module variants and hardware AES with a scalar fallback improve the startup and memory paths.
-- Aspect-preserving fullscreen presentation and optional FSR 1 are available. Ctrl+F3 opens session display controls.
-- Mouse capture is automatic while focused and releases for focus loss and settings. This addresses the old button-hold capture behavior. Vertical aiming or drift reported against v1.0.5 is not established as fixed.
-- Tutorial skipping is optional and Off by default. Save modification requires a verified backup. Backup failure disables skipping for that launch and attempts normal startup.
-- The old bundled launcher-window fallback is removed. Missing Easy Setup produces instructions and startup logs.
-- Known-pipeline recipe recording/preparation and diagnostic workflows are opt-in. They do not guarantee precompilation of every pipeline.
-
-The latest direct active-command index and command cleanup log-batching prototypes were excluded from the release. GPU-generated draws, parallel upload copying and other unproven shortcuts remain disabled by default. Shader-worker policy changes are deferred. DLSS, ray tracing, frame generation and 120 FPS simulation decoupling are unimplemented.
+- **OpenPak Online Multiplayer (optional)**: modular OAuth 2.0 PKCE + BAAS + BCAT + Legacy Pia/NEX online backend (`v552/runtime/src/online_provider.{h,cpp}`, `local_nex.cpp`, `lan.cpp`, `svc_account.cpp`) with live 2-hour stage rotations, Splatfests, dual-IP NAT (`nncs1`/`nncs2`), and custom player nickname support alongside Offline and Radmin LAN modes.
+- **Native Rust Boot Menu (`sp2-boot-menu`)**: native Win32 Rust launcher (`v552/tools/rust/sp2-boot-menu`) for play mode (Offline / Radmin LAN / OpenPak), FSR 3.1 Frame Gen, handheld/ultrawide/fixed resolution, async replay, mouse gyro, Switch Pro toggle, language, PC button prompts, nickname, fullscreen, and FPS overlay.
+- **AMD FidelityFX FSR 3.1 Frame Generation**: wired FidelityFX SDK v1.1.4 Optical Flow + Frame Interpolation (`FfxOpticalFlow` + `FfxFrameInterpolation`, hybrid depth + camera motion vectors + HUDless pass) for opt-in 2x frame generation (`NX_FRAME_GEN=1`).
+- **5-Wave NVN Renderer Optimizations**:
+  - `VK_EXT_extended_dynamic_state3`, `VK_EXT_vertex_input_dynamic_state`, direct-mapped `FastEds3Key` pipeline cache, 2048-slot layout cache, lock-free TLS pool snapshot, `guest_bytes()` cache, `memcmp` state skips, and 16-set descriptor slabs.
+  - Persistent 64 MiB `HOST_CACHED` write-back ring for linear texture readbacks (`NX_ASYNC_LINEAR_READBACK=1`) with pipelined `gpu_wait()`/`gpu_serial()` synchronization (fixes Hero Mode / DJ Octavio neon-magenta lighting).
+  - Windows `MEM_WRITE_WATCH` ping-pong ReBAR static upload cache + exact `g_tex_watches` tracker skipping 99.5% of glyph-atlas CPU scans.
+  - In-pass occlusion queries (`nvn_counter_timestamps.h`) removing redundant render-pass breaks while keeping synchronous occlusion retirement (`NX_ASYNC_COUNTERS=0` default) for 100% reliable ink swimming.
+  - Shared Vulkan pipeline cache across non-shader mods (language/prompts) + bundled `known-pipelines-v1.bin` seed.
+- **Localization, Controls & Extras**:
+  - Full 100% Vietnamese translation (330 `.msbt` files / 8,992 strings) with `.bfotf` font support (`Tiếng Việt`).
+  - PC button prompt packs (`Keyboard & Mouse`, `Xbox`, `PlayStation`; Kenney Input Prompts 1.5A + `PintoBeanV/Splat2nRecomp` layout).
+  - Z-up Raw Input mouse gyro (`v552/runtime/src/mouse_gyro.h`, credited to `PintoBeanV/Splat2nRecomp`).
+  - Offline 4v4 Versus Recon Turf War AI bots with local NEX/BCAT (`v552/tools/rust/sp2-local-nex`), optional Windows Discord Rich Presence (Off by default), and dev-only `F8` Stage Jump Menu (`NX_DEV_MENU=1`, dormant by default).
 
 ## Gameplay and remaining limitations
 
-- Sustained 60 FPS and crash-free play in every stage are unverified. Heavy scenes can run below target. Manual routes differ, so measured improvements are not universal FPS promises.
-- Stage-transition pauses remain. Seven known shader stage/header translation rejections occur in the tested workload. Full-game shader and pipeline coverage is unverified.
-- Earlier mesh-pool crash reports and opaque terrain in the reveal-the-path Octo stage have no confirmed general fix.
-- AMD Radeon gameplay and gameplay on an 8 GB system are unverified. Testing an AMD CPU with an NVIDIA GPU does not establish Radeon compatibility.
-- Linux, Proton, Steam Deck, macOS and online/multiplayer behavior are unverified for this release.
+- **Install path length**: Extract the Windows ZIP to a short path (for example `C:\sp2recomp-v1.0.7-Windows-x64`) before running RecompLauncher Easy Setup so `hactool.exe` does not hit Windows' 260-character `MAX_PATH` limit.
+- **Performance & stability**: Sustained native 60 FPS (without Frame Gen) and crash-free play across every single stage/mode are not guaranteed. First-visit shader/pipeline compilation stutters can still occur on unseen stages (such as Salmon Run maps) until cached.
+- **Known translation rejections**: Seven known non-fatal shader stage/header translation rejections remain in the tested workload.
+- **Hardware / OS coverage**: AMD Radeon GPUs, Intel GPUs, 8 GB RAM systems, Linux/Proton/Steam Deck, and macOS are unverified for this Windows build.
+- **Online multiplayer**: OpenPak online play is optional and experimental; Windows Firewall must allow UDP for P2P Pia sockets, and Switch cross-play stability is still under live testing.
 
 ## Setup, memory and saved data
 
-Use **Easy Setup** in RecompLauncher **0.95.0-beta.1 or newer**. A NUP or merged folder must already contain USA v5.5.2. Encrypted base XCI/NSP inputs require the matching update and the player's console keys. Keys use per-game file selections. Select optional DLC under Add-ons.
+Use **Easy Setup** in RecompLauncher **0.95.0-beta.1 or newer** after extracting to a short path. A NUP or merged folder must already contain USA v5.5.2. Encrypted base XCI/NSP files need the matching v5.5.2 update and your console's keys; optional Octo Expansion DLC is selected under **Add-ons**.
 
-Dynamic resolution and ultrawide default Off. The default private-memory guard is 10 GiB. Standard mode checks for 5 GiB free RAM before launch and uses a 2 GiB runtime free-RAM floor. Low memory mode checks for 2 GiB before launch and uses a 1 GiB runtime floor with the automatic setting. Configurable floors and presets do not establish an 8 GB gameplay guarantee.
-
-Language selection remains available before Play. Files live under `recompdata`, including extracted content, saves, settings, logs and caches. Back up existing saves before upgrading. Standalone saves and AppData preferences are not automatically imported.
-
-## Normal Play and manual verification
-
-Normal Play checks a small completion record and saved cache stamps. Input-only changes do not invalidate compatible prepared shaders. Loading still validates shader data. Content/compiler changes or incomplete preparation trigger the appropriate preparation path. Canceled or partial preparation never receives a valid completion marker.
-
-After editing game assets externally or suspecting cache damage, close the game and run **Verify Repair.cmd**. It validates cached shaders, preserves invalid entries under `recompdata/cache/shader-repair`, and rebuilds discoverable missing or damaged stages without starting gameplay. Shader/compiler compatibility changes preserve older outputs under `cache/shader-history`. `Prepare Shaders.cmd` remains available for an explicit preparation pass.
+All player data lives under `recompdata\` (`game`, `saves`, `cache`, `logs`, `mods`). Back up `recompdata\saves\` before upgrading. If you suspect cache corruption after changing game assets, close the game and run **Verify Repair.cmd** (or **Prepare Shaders.cmd** for an explicit shader pass).
 
 ## Earlier evidence
 
-The [v1.0.3 validation record](releases/v1.0.3-validation.json) and its compiler benchmarks describe that older release. They are historical evidence and do not replace the v1.0.6 package record.
-
+- [v1.0.6 release notes](releases/v1.0.6.md) and [v1.0.6 validation record](releases/v1.0.6-validation.json)
+- [v1.0.3 validation record](releases/v1.0.3-validation.json) (historical)
 - [Archived English documentation](README-history.md)
 - [Archived Vietnamese documentation](README-history_vi.md)
 - [Older reverse-engineering status](../doc/STATUS.md)

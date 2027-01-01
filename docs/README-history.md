@@ -1005,6 +1005,18 @@ obtained copy of the game.
   Linux and Steam Deck port, contributing runtime and recompiler fixes, PC input and
   scripted-input tooling, boot and tutorial-flow testing, Vulkan rendering
   investigations, and network-stack research.
+- [PintoBeanV](https://github.com/PintoBeanV/Splat2nRecomp) (`Splat2nRecomp`, GPL-3.0) —
+  Z-up Raw Input mouse gyro (`Rz(yaw)*Rx(pitch)` SixAxis math) and `GambitPic.bffnt`
+  button-prompt cell layout.
+- [OpenPak](https://openpak.org) (`tobagin`) — optional online multiplayer collaboration
+  (`recomp-sp2`), OAuth 2.0 PKCE / BAAS / BCAT Recomp API, dual-IP NAT check, and
+  Legacy Pia/NEX Switch cross-play support.
+- Third-party libraries and assets:
+  [AMD FidelityFX SDK v1.1.4](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)
+  (MIT License, FSR 3.1 Optical Flow & Frame Interpolation),
+  [Kenney Input Prompts 1.5A](https://kenney.nl/assets/input-prompts) (CC0 1.0),
+  upstream NVN/recompiler runtime ([MIT License](../v552/LICENSE-Wonder-MIT)),
+  RecompLauncher, SDL3, and zstd.
 
 ## License
 
