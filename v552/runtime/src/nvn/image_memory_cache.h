@@ -7,6 +7,7 @@ namespace nx::nvn {
 class ImageMemoryCache {
     struct Entry { VkDeviceMemory memory; uint64_t bytes; uint32_t type; uint64_t retired = 0; };
     std::vector<Entry> free_;
+    std::vector<VkDeviceMemory> pending_free_;
     std::map<VkDeviceMemory, Entry> active_;
     uint64_t bytes_ = 0, budget_;
     size_t limit_, burst_limit_;
@@ -22,6 +23,19 @@ public:
         : budget_(budget), limit_(limit), burst_limit_(burst_limit>limit?burst_limit:limit), prefer_small_(prefer_small), near_fit_(near_fit) {}
     uint64_t cached_bytes() const { return bytes_; }
     size_t cached_count() const { return free_.size(); }
+    size_t pending_free_count() const { return pending_free_.size(); }
+    // Defer vkFreeMemory calls out of bulk retirement paths so the render thread
+    // stays smooth. max_count == 0 flushes all pending allocations immediately.
+    size_t flush_pending(size_t max_count) {
+        size_t freed = 0;
+        while (!pending_free_.empty() && (max_count == 0 || freed < max_count)) {
+            VkDeviceMemory mem = pending_free_.back();
+            pending_free_.pop_back();
+            nx::vk::p_vkFreeMemory(vk_device(), mem, nullptr);
+            ++freed;
+        }
+        return freed;
+    }
     uint64_t allocation_bytes(VkDeviceMemory memory,uint64_t fallback)const{auto it=active_.find(memory);return it==active_.end()?fallback:it->second.bytes;}
     // The caller advances this at completed-submit maintenance boundaries. Only
     // already-unbound, retired allocations are in free_; active memory is untouched.
@@ -36,7 +50,7 @@ public:
             ++trimmed;
             Entry e = oldest;
             free_.erase(free_.begin()); bytes_ -= e.bytes; released += e.bytes;
-            nx::vk::p_vkFreeMemory(vk_device(), e.memory, nullptr);
+            pending_free_.push_back(e.memory);
         }
         return released;
     }
@@ -49,6 +63,7 @@ public:
     void drain() {
         for (auto& e : free_) nx::vk::p_vkFreeMemory(vk_device(), e.memory, nullptr);
         free_.clear(); bytes_ = 0;
+        flush_pending(0);
     }
     VkResult allocate(const VkMemoryAllocateInfo& ai, VkDeviceMemory* out) {
         // Specialized allocations (dedicated/export/device-address) have independent rules.
@@ -68,7 +83,7 @@ public:
         }
         ++misses;
         VkResult result = nx::vk::p_vkAllocateMemory(vk_device(), &ai, nullptr, out);
-        if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST && !free_.empty()) {
+        if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST && (!free_.empty() || !pending_free_.empty())) {
             drain();
             result = nx::vk::p_vkAllocateMemory(vk_device(), &ai, nullptr, out);
         }
@@ -77,10 +92,16 @@ public:
     }
     void retire(VkDeviceMemory memory, bool bulk = false) {
         auto it = active_.find(memory);
-        if (it == active_.end()) { nx::vk::p_vkFreeMemory(vk_device(), memory, nullptr); return; }
+        if (it == active_.end()) {
+            pending_free_.push_back(memory);
+            if (pending_free_.size() > 1024) flush_pending(16);
+            return;
+        }
         Entry e = it->second; active_.erase(it);
         if (!e.bytes || e.bytes > budget_ || !limit_) {
-            nx::vk::p_vkFreeMemory(vk_device(), memory, nullptr); return;
+            pending_free_.push_back(memory);
+            if (pending_free_.size() > 1024) flush_pending(16);
+            return;
         }
         // FIFO eviction and an exact size/type match keep memory bounded across changing resolutions.
         // Avoid emptying hundreds of small entries to park a single large one.
@@ -97,18 +118,20 @@ public:
                     if (p->bytes > e.bytes && (largest == free_.end() || p->bytes > largest->bytes)) largest = p;
             }
             if (largest == free_.end()) {
-                nx::vk::p_vkFreeMemory(vk_device(), memory, nullptr);
+                pending_free_.push_back(memory);
+                if (pending_free_.size() > 1024) flush_pending(16);
                 return;
             }
             const Entry old = *largest;
             bytes_ -= old.bytes;
             free_.erase(largest);
-            nx::vk::p_vkFreeMemory(vk_device(), old.memory, nullptr);
+            pending_free_.push_back(old.memory);
         }
         while (!free_.empty() && (free_.size() >= cap || bytes_ > budget_ - e.bytes)) {
             Entry old = free_.front(); free_.erase(free_.begin()); bytes_ -= old.bytes;
-            nx::vk::p_vkFreeMemory(vk_device(), old.memory, nullptr);
+            pending_free_.push_back(old.memory);
         }
+        if (pending_free_.size() > 1024) flush_pending(16);
         e.retired = epoch_;
         free_.push_back(e); bytes_ += e.bytes;
     }

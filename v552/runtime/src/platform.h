@@ -109,6 +109,8 @@ uint64_t memguard_overlap_ns(uint64_t from, uint64_t to);
 // (frame_stats.cpp; Linux and Android, zeros elsewhere).
 void thread_counters(uint64_t& cpu_ns, long faults[2], long switches[2]);
 void input_script(PadState& p);  // NX_INPUT_SCRIPT presses (input_script.cpp), for unattended runs
+void input_tape_pad(PadState& p);  // final guest-facing pad poll; records or replaces physical input
+bool input_tape_motion(unsigned sensor, unsigned capacity, void* out, unsigned& count, bool record);
 
 // Audio: s16 stereo 48 kHz. `done` is called (on any thread) when a submitted buffer has been played.
 using AudioDone = void (*)(void* ctx);

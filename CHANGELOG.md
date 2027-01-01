@@ -1,5 +1,27 @@
 # Changes
 
+## 1.0.7 — 2027-01-01
+
+- **Online multiplayer (OpenPak)**: Add modular OAuth 2.0 PKCE + BAAS + BCAT + Legacy Pia/NEX online backend (`v552/runtime/src/online_provider.{h,cpp}`, `local_nex.cpp`, `lan.cpp`, `svc_account.cpp`) with OpenPak (`recomp-sp2`) support alongside Offline and Radmin LAN modes, live 2-hour stage rotations, Splatfests, dual-IP NAT (`nncs1`/`nncs2`), and custom player nickname support.
+- **Native Rust Boot Menu (`sp2-boot-menu`)**: Replace legacy settings flow with a native Win32 Rust launcher (`v552/tools/rust/sp2-boot-menu`) supporting play modes (Offline, Radmin LAN/Host/Join, OpenPak), FSR 3.1 Frame Generation, handheld/ultrawide/fixed resolution, async replay, mouse gyro, Switch Pro toggle, language, button prompts, nickname, and fullscreen/FPS overlay.
+- **FSR 3.1 Frame Generation**: Wire **AMD FidelityFX SDK v1.1.4** (MIT License) Optical Flow & Frame Interpolation (`FfxOpticalFlow` + `FfxFrameInterpolation`, hybrid depth + camera motion vectors + HUDless pass) for opt-in 2x frame generation (`NX_FRAME_GEN=1`).
+- **NVN Renderer & 5-Wave FPS Optimizations (`-52.4%` frame time on NILS Statue)**:
+  - Lock-free TLS GPU pool lookup, `guest_bytes()` cache, `memcmp` no-op state skips, `VK_EXT_extended_dynamic_state3` + `VK_EXT_vertex_input_dynamic_state`, direct-mapped `FastEds3Key` pipeline cache, 2048-slot layout cache, and 16-set descriptor slab allocation.
+  - Persistent 64 MiB `HOST_CACHED` write-back ring for linear texture readbacks (`NX_ASYNC_LINEAR_READBACK=1`) with synchronized `gpu_wait()`/`gpu_serial()` retirement (fixes Hero Mode / DJ Octavio neon-magenta lighting).
+  - Windows `MEM_WRITE_WATCH` ping-pong static GPU upload cache (ReBAR) + exact `g_tex_watches` tracker eliminating 99.5% of glyph-atlas CPU rescans.
+  - In-pass occlusion queries (`nvn_counter_timestamps.h`) removing redundant render-pass breaks while keeping synchronous occlusion retirement (`NX_ASYNC_COUNTERS=0` default) so ink swimming and ink coverage remain 100% reliable.
+  - Share Vulkan pipeline cache across non-shader mods (language/prompts) and bundle a `known-pipelines-v1.bin` seed.
+- **Localization & Controls**:
+  - Full 100% Vietnamese translation (330 `.msbt` files / 8,992 strings) with `.bfotf` font glyph support (`Tiếng Việt`).
+  - PC button prompt packs (`Keyboard & Mouse`, `Xbox`, `PlayStation`; **Kenney Input Prompts 1.5A** CC0 1.0 icons with `PintoBeanV/Splat2nRecomp` `GambitPic.bffnt` layout).
+  - Z-up Raw Input mouse gyro (`Rz(yaw)*Rx(pitch)` SixAxis math in `v552/runtime/src/mouse_gyro.h`), credited to **`PintoBeanV/Splat2nRecomp`** (GPL-3.0).
+- **Offline Bots, Dev Tools & Extras**:
+  - Offline 4v4 Versus Recon Turf War AI bots with local NEX/BCAT (`v552/tools/rust/sp2-local-nex`).
+  - Dev-only `F8` Stage Jump Menu (`NX_DEV_MENU=1`, dormant by default).
+  - Optional Windows Discord Rich Presence (defaults Off; see [setup notes](v552/docs/DISCORD-PRESENCE.md)).
+  - Opt-in single-peer Windows UDP [LAN backend](v552/docs/LAN.md).
+- **Licensing**: Project licensed under **GNU GPL v3.0** (`GPL-3.0-or-later`) while preserving upstream MIT attribution in `v552/LICENSE-Wonder-MIT`.
+
 ## 1.0.6 — 2026-12-13
 
 - Reduce bulk stage-exit image cleanup and skip disjoint retained command scans.

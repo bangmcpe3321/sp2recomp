@@ -233,7 +233,12 @@ bool make_shader_info(const uint8_t* code, const uint8_t* control, std::vector<u
 
 const char* stage_name(ShaderStage s);
 // NX_SHADER_STORAGE_BEGIN
+// The native alpha epilogue separately reads reference bits from alpha_test[0].
+// These CPU-storage APIs preserve the original translated shader bytes.
 std::vector<uint32_t> shader_words(const ShaderInfo* shader);
+void retain_shader_code(ShaderInfo& shader);
+uint64_t retained_shader_bytes(const ShaderInfo* shader);
+void release_retained_shader_code(const ShaderInfo* shader);
 // NX_SHADER_STORAGE_END
 const char* source_name(NvnSource s);
 // Caller has checked that program_start leaves at least four bytes in the code block.

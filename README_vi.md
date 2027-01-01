@@ -6,21 +6,28 @@
 [![Listed on PlayPorted](https://playported.com/badge.svg)](https://playported.com/ports/3672-splatoon-2/)
 
 Bản **Splatoon 2** được biên dịch lại để chạy trực tiếp trên Windows x64,
-dùng renderer NVN trên Vulkan. Bản phát triển PC **v1.0.6** sử dụng bản game
+dùng renderer NVN trên Vulkan. Bản phát triển PC **v1.0.7** sử dụng bản game
 **USA v5.5.2** của bạn, có hỗ trợ nhập Octo Expansion tùy chọn.
 
 ## Tình trạng
 
+**v1.0.7** bổ sung chơi trực tuyến **OpenPak** tùy chọn (OAuth 2.0 PKCE, BAAS,
+vòng xoay màn/Splatfest BCAT trực tiếp, Legacy Pia/NEX), Rust Boot Menu
+(`sp2-boot-menu`), **AMD FidelityFX FSR 3.1 Frame Generation**, tối ưu renderer
+NVN 5 đợt (EDS3, dynamic vertex input, ReBAR + `MEM_WRITE_WATCH`, sửa ánh sáng
+Hero Mode & lỗi lặn mực), Việt hóa 100%, biểu tượng nút PC, mouse gyro trục Z,
+bot 4v4 ngoại tuyến và [chơi LAN thử nghiệm](v552/docs/LAN.md).
+
 Xem [tình trạng và các lỗi đã biết](docs/STATUS_vi.md). Port vẫn đang thử nghiệm;
 chưa xác nhận 60 FPS ổn định hoặc không crash trong mọi màn chơi.
 
-**v1.0.6** cải thiện chuẩn bị renderer, dọn tài nguyên khi thoát màn chơi,
-chẩn đoán khởi động, tự giữ chuột và hiển thị toàn màn hình. Bổ sung FSR 1
-tùy chọn và bảng thiết lập trong game. Xem [ghi chú phát hành](docs/releases/v1.0.6.md).
+**v1.0.6** đã cải thiện chuẩn bị renderer, dọn tài nguyên khi thoát màn chơi,
+chẩn đoán khởi động, tự giữ chuột và hiển thị toàn màn hình, đồng thời bổ sung
+FSR 1 tùy chọn và bảng thiết lập trong game. Xem [ghi chú v1.0.6](docs/releases/v1.0.6.md).
 
 ## Chơi game
 
-1. Tải và giải nén [bản Windows x64 v1.0.6](https://github.com/bangmcpe3321/sp2recomp/releases/tag/v1.0.6).
+1. Tải và giải nén [bản Windows x64 v1.0.7](https://github.com/bangmcpe3321/sp2recomp/releases/tag/v1.0.7).
 2. Trong RecompLauncher, chọn **Developer → Add a build**, mở thư mục có
    `recomplauncher.json`, rồi chọn **Set Up** với NUP hoặc thư mục game USA v5.5.2.
    XCI/NSP game gốc đã mã hóa cần update v5.5.2 và khóa từ máy Switch của bạn.

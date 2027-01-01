@@ -362,6 +362,20 @@ run(data,options=("--skip-tutorial=0",))
 check(environment()['NX_SKIP_TUTORIAL']=='0', 'Tutorial skip could not be disabled')
 run(data,options=("--skip-tutorial=invalid",),expected=1)
 del os.environ['NX_SKIP_TUTORIAL']
+os.environ['NX_DISCORD_PRESENCE']='1'
+run(data)
+check(environment()['NX_DISCORD_PRESENCE']=='0', 'Discord presence inherited an enabled default')
+previous=order(data);stamp=pack.stat().st_mtime_ns
+run(data,options=("--discord-presence=1","--discord-client-id=123456789012345678"))
+check(environment()['NX_DISCORD_PRESENCE']=='1' and environment()['NX_DISCORD_CLIENT_ID']=='123456789012345678', 'Discord options were not forwarded')
+check(order(data)==previous+['game'] and pack.stat().st_mtime_ns==stamp,'Discord options invalidated shaders')
+for invalid in ('abc','0','123456789012345678901','18446744073709551616'):
+    run(data,options=("--discord-client-id="+invalid,),expected=1)
+run(data,options=("--discord-presence=invalid",),expected=1)
+os.environ['NX_DISCORD_CLIENT_ID']='123456789012345679'
+run(data,options=("--discord-presence=1",))
+check(environment()['NX_DISCORD_CLIENT_ID']==os.environ['NX_DISCORD_CLIENT_ID'],'Public Discord ID environment override lost')
+del os.environ['NX_DISCORD_PRESENCE'];del os.environ['NX_DISCORD_CLIENT_ID']
 report = {"checks": checks, "result": "PASS", "gameplay_started": False, "evidence": str(root)}
 (root / "results.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
 print(json.dumps(report, indent=2))

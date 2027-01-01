@@ -24,9 +24,8 @@ inline bool stream_copy_payload(uint8_t* dst,const uint8_t* src,size_t size){
         src+=64;dst+=64;size-=64;streamed=true;
     }
     if(size)std::memcpy(dst,src,size);
-    // Subsequent CPU reads of an upload are allowed too. Complete both store
-    // and load ordering before returning, not just before Vulkan submission.
-    if(streamed)_mm_mfence();
+    // Order non-temporal streaming stores before returning (matching parallel_upload_prepare.h).
+    if(streamed)_mm_sfence();
     return streamed;
 #else
     if(size)std::memcpy(dst,src,size);return false;

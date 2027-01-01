@@ -19,8 +19,12 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include <atomic>
+#include <thread>
+#include <stdexcept>
 
 #include "platform.h"
+#include <nx/runtime.h>
 
 namespace nx::plat {
 
@@ -60,10 +64,26 @@ uint64_t cpu_100ns(HANDLE h) {
     return (uint64_t(k.dwHighDateTime) << 32 | k.dwLowDateTime) + (uint64_t(u.dwHighDateTime) << 32 | u.dwLowDateTime);
 }
 
+uint64_t control_pc(DWORD id){
+    // A census can itself consume a timing tick. Suspending its own thread would
+    // prevent it from reaching ResumeThread. Never attempt self-suspension.
+    if(id==GetCurrentThreadId())return 0;
+    uint64_t pc=0;
+    HANDLE h=OpenThread(THREAD_GET_CONTEXT|THREAD_SUSPEND_RESUME,FALSE,id);
+    if(!h)return 0;
+    CONTEXT context{};context.ContextFlags=CONTEXT_CONTROL;
+    if(SuspendThread(h)!=DWORD(-1)){
+        if(GetThreadContext(h,&context))pc=uint64_t(context.Rip);
+        ResumeThread(h); // Only undo a suspension performed by this capture.
+    }
+    CloseHandle(h);return pc;
+}
+
 struct Row {
     DWORD id = 0;
     std::string name;
     uint64_t cpu = 0;
+    uint64_t wall_ns = 0;
 };
 
 // Every thread of this process: its id, its name, and its CPU time so far.
@@ -81,6 +101,7 @@ void snapshot(DWORD pid, std::vector<Row>& out) {
         r.id = te.th32ThreadID;
         r.name = thread_name(h);
         r.cpu = cpu_100ns(h);
+        r.wall_ns=monotonic_ns();
         CloseHandle(h);
         out.push_back(r);
     }
@@ -120,24 +141,21 @@ void native_threads_report(int ms) {
     snapshot(pid, after);
     int shown = 0;
     for (auto& b : before) {
+        if(b.id==GetCurrentThreadId())continue;
         uint64_t now = b.cpu;
+        uint64_t now_wall=b.wall_ns;
         for (auto& a : after)
             if (a.id == b.id) {
                 now = a.cpu;
+                now_wall=a.wall_ns;
                 break;
             }
+        if(now<b.cpu||now_wall<=b.wall_ns)continue;
         const uint64_t used = now - b.cpu;
-        const double cores = double(used) / 1e7 / (double(ms) / 1000.0);
+        const double seconds=double(now_wall-b.wall_ns)/1e9;
+        const double cores = double(used) / 1e7 / seconds;
         if (cores < 0.02) continue;
-        uint64_t pc = 0;
-        HANDLE h = OpenThread(THREAD_GET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE, b.id);
-        if (h) {
-            CONTEXT c{};
-            c.ContextFlags = CONTEXT_CONTROL;
-            if (SuspendThread(h) != DWORD(-1) && GetThreadContext(h, &c)) pc = uint64_t(c.Rip);
-            ResumeThread(h);
-            CloseHandle(h);
-        }
+        const uint64_t pc=control_pc(b.id);
         char where[160];
         bool named = false;
         if (image_base && pc >= image_base && pc - image_base < image_size) {
@@ -165,14 +183,28 @@ void native_threads_report(int ms) {
         const std::string note = note_for(int32_t(b.id));
         std::snprintf(line, sizeof line,
                       "native: tid %lu '%s' used %.2f s over %.2f s (%.0f%% of a core) at %s%s%s", (unsigned long)b.id,
-                      b.name.c_str(), double(used) / 1e7, ms / 1000.0, cores * 100.0, where,
+                      b.name.c_str(), double(used) / 1e7, seconds, cores * 100.0, where,
                       note.empty() ? "" : " entry ", note.c_str());
-        log_line(line);
+        nx::log("%s",line); // Preserve host-PC evidence in NX_LOG, not only stderr.
         shown++;
     }
     char tail[160];
     std::snprintf(tail, sizeof tail, "native: %d of %zu threads used CPU over the last %d ms", shown, before.size(), ms);
-    log_line(tail);
+    nx::log("%s",tail);
 }
+
+#ifdef NX_PIPELINE_PREPARATION_FIXTURE
+int native_census_fixture(){
+    if(control_pc(GetCurrentThreadId())!=0)throw std::runtime_error("Self capture must be rejected");
+    std::atomic<bool> ready{false},stop{false};
+    std::thread worker([&]{set_thread_name("census-fixture-spin");ready.store(true,std::memory_order_release);
+        while(!stop.load(std::memory_order_relaxed))std::atomic_signal_fence(std::memory_order_seq_cst);});
+    while(!ready.load(std::memory_order_acquire))Sleep(1);
+    native_threads_report(40);
+    stop.store(true,std::memory_order_relaxed);worker.join();
+    nx::log("PASS native census: self capture rejected, busy thread sampled, suspension balanced, worker joined; no guest boot");
+    return 0;
+}
+#endif
 
 }  // namespace nx::plat

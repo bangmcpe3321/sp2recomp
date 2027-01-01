@@ -6,22 +6,30 @@
 [![Listed on PlayPorted](https://playported.com/badge.svg)](https://playported.com/ports/3672-splatoon-2/)
 
 A native **Splatoon 2** recompilation for Windows x64, using an NVN-on-Vulkan
-renderer. The v1.0.6 experimental release targets your own **USA game v5.5.2** copy, with
+renderer. The v1.0.7 experimental release targets your own **USA game v5.5.2** copy, with
 optional Octo Expansion support.
 
 ## Status
+
+**v1.0.7** adds optional **OpenPak** online multiplayer (OAuth 2.0 PKCE, BAAS, live
+BCAT rotations/Splatfests, Legacy Pia/NEX), a native Rust boot menu (`sp2-boot-menu`),
+**AMD FidelityFX FSR 3.1 Frame Generation**, 5-wave NVN renderer optimizations
+(EDS3, dynamic vertex input, ReBAR + `MEM_WRITE_WATCH` static cache, in-pass occlusion
+queries, Hero Mode lighting & ink-swimming fixes), 100% Vietnamese UI translation,
+PC button prompts, Z-up mouse gyro, offline 4v4 Versus Recon bots, and
+[experimental LAN play](v552/docs/LAN.md).
 
 See [status and known issues](docs/STATUS.md) for verified behavior, performance
 limits and test coverage. This remains an experimental port; a steady 60 FPS
 and crash-free play in every stage are not established.
 
-**v1.0.6** improves renderer preparation, stage-exit cleanup, startup diagnostics,
-mouse capture and fullscreen presentation. It adds optional FSR 1 and in-game
-session controls. See the [release notes](docs/releases/v1.0.6.md).
+**v1.0.6** improved renderer preparation, stage-exit cleanup, startup diagnostics,
+mouse capture and fullscreen presentation, and added optional FSR 1 and in-game
+session controls. See the [v1.0.6 release notes](docs/releases/v1.0.6.md).
 
 ## Play
 
-1. Download the [v1.0.6 Windows x64 release](https://github.com/bangmcpe3321/sp2recomp/releases/tag/v1.0.6) and unzip it.
+1. Download the [v1.0.7 Windows x64 release](https://github.com/bangmcpe3321/sp2recomp/releases/tag/v1.0.7) and unzip it.
 2. In RecompLauncher, use **Developer → Add a build**, select the folder containing
    `recomplauncher.json`, then **Set Up** your own USA v5.5.2 NUP or merged folder.
    Encrypted base XCI/NSP files need the v5.5.2 update and your console's keys;

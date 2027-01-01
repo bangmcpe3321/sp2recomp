@@ -7,7 +7,12 @@
 #include <nx/runtime.h>
 #include <nx/tutorial_skip.h>
 
+#include "boot_menu.h"
 #include "kernel.h"
+#include "lan.h"
+#include "local_nex.h"
+#include "online_provider.h"
+#include "discord_presence.h"
 #include "platform.h"
 
 extern const nx::ModuleInfo nx_module_main;
@@ -83,10 +88,18 @@ void boot() {
     if (const char* t = std::getenv("NX_TRACE")) g_trace = *t == '1';
     if (plat::setting("trace") == "1") g_trace = true;
     log("Splatoon 2 v5.5.2 development build (592c7051a4e620563d0296096d8f0ac5)");
+    if (!nx::boot_menu::show()) {
+        log("boot menu: user quit");
+        return;
+    }
+    discord_presence::start();
     tutorial_skip_prepare(plat::data_root());
     memory_init();
     kernel_init();
     const ModuleInfo* mods[] = {&nx_module_main, &nx_module_sdk};
+    lan::install(std::getenv("NX_LAN_PEER"));
+    nx::local_nex::install(std::getenv("NX_LOCAL_NEX_SERVER"));
+    nx::online::install();
     load_modules(mods, 2, plat::data_root() + "/analysis");
     uint32_t main_thread = create_main_thread(16ull << 20);
     CPU& c = current_cpu();
@@ -98,6 +111,8 @@ void boot() {
     uint64_t start = function(nx_module_sdk, "_ZN2nn4init5StartEmmPFvvES2_");
     log("entering nn::init::Start at %s", describe(start).c_str());
     call(c, start);
+    nx::online::stop();
+    discord_presence::stop();
     log("returned from nn::init::Start");
 }
 

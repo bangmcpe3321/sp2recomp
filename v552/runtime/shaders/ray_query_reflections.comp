@@ -1,0 +1,51 @@
+#version 460
+#extension GL_EXT_ray_query : require
+layout(local_size_x=64) in;
+layout(set=0, binding=0) uniform accelerationStructureEXT scene;
+struct Sample { vec4 position; vec4 normal; vec4 incoming; };
+struct Hit { uvec4 info; vec4 data; };
+layout(set=0, binding=1, std430) readonly buffer Samples { Sample samples[]; };
+layout(set=0, binding=2, std430) writeonly buffer Hits { Hit hits[]; };
+layout(set=0, binding=3, std430) readonly buffer Vertices { float vertices[]; };
+layout(set=0, binding=4, std430) readonly buffer Indices { uint indices[]; };
+layout(push_constant) uniform Params { uint count; float epsilon; uint primary; } params;
+vec3 vertex(uint index) { uint o=index*3; return vec3(vertices[o],vertices[o+1],vertices[o+2]); }
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    if(i>=params.count) return;
+    Sample s=samples[i];
+    vec3 n;
+    vec3 position=s.position.xyz;
+    vec3 incoming=normalize(s.incoming.xyz);
+    Hit result; result.info=uvec4(0); result.data=vec4(0);
+    if(params.primary!=0) {
+        rayQueryEXT primary;
+        rayQueryInitializeEXT(primary,scene,gl_RayFlagsOpaqueEXT,0xff,position,params.epsilon,incoming,s.position.w);
+        while(rayQueryProceedEXT(primary)) {}
+        if(rayQueryGetIntersectionTypeEXT(primary,true)!=gl_RayQueryCommittedIntersectionTriangleEXT) { hits[i]=result;return; }
+        uint primitive=rayQueryGetIntersectionPrimitiveIndexEXT(primary,true);
+        vec3 a=vertex(indices[primitive*3]);
+        vec3 b=vertex(indices[primitive*3+1]);
+        vec3 c=vertex(indices[primitive*3+2]);
+        vec3 face=cross(b-a,c-a);
+        if(dot(face,face)<1e-20) { hits[i]=result;return; }
+        n=normalize(face);if(dot(n,incoming)>0) n=-n;
+        float distance=rayQueryGetIntersectionTEXT(primary,true);
+        position+=incoming*distance;
+        result.info.w=primitive+1;
+        result.data.w=distance;
+    } else n=normalize(s.normal.xyz);
+    vec3 direction=reflect(incoming,n);
+    // Offset toward the reflected hemisphere, including back-facing surfaces.
+    vec3 origin=position+n*(dot(direction,n)>=0.0?params.epsilon:-params.epsilon);
+    rayQueryEXT query;
+    rayQueryInitializeEXT(query,scene,gl_RayFlagsOpaqueEXT,0xff,origin,
+                         params.epsilon,direction,s.position.w);
+    while(rayQueryProceedEXT(query)) {}
+    if(rayQueryGetIntersectionTypeEXT(query,true)==gl_RayQueryCommittedIntersectionTriangleEXT) {
+        result.info.xyz=uvec3(1,rayQueryGetIntersectionPrimitiveIndexEXT(query,true),
+                              rayQueryGetIntersectionInstanceCustomIndexEXT(query,true));
+        result.data.xyz=vec3(rayQueryGetIntersectionTEXT(query,true),rayQueryGetIntersectionBarycentricsEXT(query,true));
+    }
+    hits[i]=result;
+}

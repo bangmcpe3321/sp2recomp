@@ -26,10 +26,15 @@ LRESULT CALLBACK procedure(HWND window,UINT message,WPARAM w,LPARAM l){
 }
 #endif
 }
-int prepare_known_pipelines_ui(){
+int prepare_known_pipelines_ui(bool resident){
     State state;
     auto run=[&](){
-        try{state.result=prepare_known_pipelines(state.cancel,[&](PipelinePreparationProgress p){std::lock_guard guard(state.lock);state.progress=p;});}
+        try{state.result=prepare_known_pipelines(state.cancel,[&](PipelinePreparationProgress p){
+            std::lock_guard guard(state.lock);state.progress=p;
+            if(p.done==0||p.done==p.total||p.done%16==0){
+                std::printf("SP2_PIPELINE_PROGRESS\t%u\t%u\t%u\t%u\t%u\n",p.done,p.total,p.built,p.skipped,p.failed);std::fflush(stdout);
+            }
+        },resident);}
         catch(const std::exception& e){nx::log("pipeline preparation failed: %s",e.what());state.result=1;}
         state.finished=true;
     };

@@ -54,6 +54,8 @@ def main():
     apply_resolution()
     from patch_yaz0_guard import apply as apply_yaz0_guard
     apply_yaz0_guard()
+    from patch_ai_observe import apply as apply_ai_observe
+    apply_ai_observe()
     sources = sorted(p.relative_to(ROOT) for name in ('main', 'sdk')
                      for p in (ROOT / 'gen' / name).glob('*.cpp'))
     if not sources:
@@ -85,8 +87,9 @@ def main():
     response.write_text('\n'.join(objects))
     args = [str(CXX), '-o', str(ROOT / 'sp2-v552.exe'), f'@{response}',
             '-lxaudio2_8', '-lxinput', '-ldbghelp', '-lole32', '-loleaut32', '-luuid',
-            '-luser32', '-lgdi32', '-lshell32', '-lshlwapi', '-ladvapi32', '-lws2_32',
-            '-lwinmm', '-lversion', '-static']
+            '-luser32', '-lgdi32', '-lgdiplus', '-lshell32', '-lshlwapi', '-ladvapi32', '-lws2_32',
+            '-liphlpapi', '-lbcrypt', '-lwinmm', '-lversion',
+            '-lwinhttp', '-lcrypt32', '-lsecur32', '-static']
     with (OUT / 'link.log').open('w') as stream:
         subprocess.run(args, cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT, check=True)
     print(f'Built {ROOT / "sp2-v552.exe"}', flush=True)

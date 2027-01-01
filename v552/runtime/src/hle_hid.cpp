@@ -16,6 +16,7 @@
 
 #include "ipc.h"
 #include "platform.h"
+#include "dev_stage_jump.h"
 #if defined(_WIN32)
 #include "mouse_gyro.h"
 #endif
@@ -129,6 +130,7 @@ PadState read() {
     if (p.rx > t) p.buttons |= kStickRRight;
     if (p.ry > t) p.buttons |= kStickRUp;
     if (p.ry < -t) p.buttons |= kStickRDown;
+    input_tape_pad(p);
     return p;
 }
 
@@ -171,6 +173,7 @@ void GetNpadState(CPU& c) {
 // Wonder ignores the return value and reads all 16 entries it asks for, telling new samples by their sampling
 // numbers, so every call adds a sample and returns up to 16 of the latest (older entries stay as they were).
 void GetNpadStatesFullKey(CPU& c) {
+    if (nx::dev_stage_jump_pending()) nx::dev_stage_jump_poll(c);
     {
         static std::atomic<uint64_t> calls{0};
         uint64_t n = ++calls;
@@ -548,6 +551,10 @@ void GetSixAxisSensorStates(CPU& c) {  // (SixAxisSensorState*, int, const SixAx
     if (!sixaxis_on()) return;
     const uint32_t id = ld<uint32_t>(c.x[2]), sensor = ld<uint32_t>(c.x[2] + 4);
     if (id != 0 || sensor >= 2) return;  // only player 1's sensors are connected
+    unsigned tape_count = 0;
+    if (input_tape_motion(sensor, unsigned(capacity), reinterpret_cast<void*>(out), tape_count, false)) {
+        c.x[0] = tape_count; return;
+    }
 #if defined(_WIN32)
     float pose_pitch,pose_yaw;
     if (!sixaxis_seek() && !sixaxis_grid() && !sixaxis_wobble() && !sixaxis_pose(pose_pitch,pose_yaw)) {
@@ -556,6 +563,8 @@ void GetSixAxisSensorStates(CPU& c) {  // (SixAxisSensorState*, int, const SixAx
         // PATCH-GYRO-STREAM-CONTINUITY: no sensor data means no new samples.
         // Fabricated fallback samples can jump sead's last-sampling counter.
         for(unsigned i=0;i<n;i++)store_mouse_gyro_state(out+0x60ull*i,samples[i]);
+        tape_count = n;
+        input_tape_motion(sensor, unsigned(capacity), reinterpret_cast<void*>(out), tape_count, true);
         c.x[0]=n;return;
     }
 #endif
@@ -576,6 +585,8 @@ void GetSixAxisSensorStates(CPU& c) {  // (SixAxisSensorState*, int, const SixAx
     for (int i = 1; i < written; i++)
         std::memcpy(reinterpret_cast<void*>(out + 0x60ull * i), samples[i].data(), 0x60);
     c.x[0] = uint64_t(written);
+    tape_count = unsigned(written);
+    input_tape_motion(sensor, unsigned(capacity), reinterpret_cast<void*>(out), tape_count, true);
 }
 
 }  // namespace

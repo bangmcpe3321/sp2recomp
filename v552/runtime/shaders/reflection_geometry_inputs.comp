@@ -1,0 +1,19 @@
+#version 450
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer NativeOutputs {vec4 values[];} native_output;
+layout(set=0,binding=1,std430) writeonly buffer WorldPositions {float values[];} world;
+layout(set=0,binding=2,std430) writeonly buffer Status {uint values[];} status;
+layout(push_constant,std430) uniform Parameters {uvec4 counts;vec4 view[3];vec4 projection;} p;
+void main(){
+    uint vertex=gl_GlobalInvocationID.x;if(vertex>=p.counts.x)return;
+    vec4 clip=native_output.values[vertex*p.counts.y+p.counts.z];
+    vec3 v=vec3(clip.x/p.projection.x,clip.y/p.projection.y,-clip.w);
+    v-=vec3(p.view[0].w,p.view[1].w,p.view[2].w);
+    vec3 result=vec3(p.view[0].x*v.x+p.view[1].x*v.y+p.view[2].x*v.z,
+                     p.view[0].y*v.x+p.view[1].y*v.y+p.view[2].y*v.z,
+                     p.view[0].z*v.x+p.view[1].z*v.y+p.view[2].z*v.z);
+    bool valid=!any(isnan(clip))&&!any(isinf(clip))&&!any(isnan(result))&&!any(isinf(result))&&all(lessThanEqual(abs(result),vec3(1e6)));
+    if(!valid)result=vec3(0);
+    world.values[vertex*3]=result.x;world.values[vertex*3+1]=result.y;world.values[vertex*3+2]=result.z;
+    status.values[vertex]=valid?1:0;
+}

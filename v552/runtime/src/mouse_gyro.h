@@ -1,4 +1,6 @@
 // Timestamped mouse movement becomes a coherent 200 Hz virtual motion sensor.
+// Z-up R = Rz(yaw) * Rx(pitch) orientation & rate formulation adapted from
+// PintoBeanV/Splat2nRecomp (GPL-3.0-or-later).
 #pragma once
 #include <algorithm>
 #include <array>
@@ -23,78 +25,91 @@ class MouseGyro {
     unsigned count_=0, head_=0;
     uint64_t tick_=0;
     bool initialized_=false, captured_=false;
-    double q_[4]={0,0,0,1}; // body-to-world quaternion, xyzw
-    double pending_[3]={}, angle_[3]={};
+    double yaw_=0.0, pitch_=0.0; // revolutions
+    double pending_yaw_=0.0, pending_pitch_=0.0; // revolutions
 
-    void integrate(double* radians) {
-        const double magnitude=std::hypot(radians[0],radians[1],radians[2]);
-        if (magnitude==0) return;
-        const double k=std::sin(magnitude*.5)/magnitude;
-        const double x=radians[0]*k,y=radians[1]*k,z=radians[2]*k,w=std::cos(magnitude*.5);
-        const double next[4]={q_[3]*x+q_[0]*w+q_[1]*z-q_[2]*y,
-                              q_[3]*y-q_[0]*z+q_[1]*w+q_[2]*x,
-                              q_[3]*z+q_[0]*y-q_[1]*x+q_[2]*w,
-                              q_[3]*w-q_[0]*x-q_[1]*y-q_[2]*z};
-        double norm=0;for(double v:next)norm+=v*v;norm=std::sqrt(norm);
-        for(unsigned i=0;i<4;i++)q_[i]=next[i]/norm;
-        for(unsigned i=0;i<3;i++)angle_[i]+=radians[i]/tau;
-    }
-    void publish(const double* delta) {
-        MouseGyroSample s;s.sampling_number=tick_+1;
-        for(unsigned i=0;i<3;i++) {
-            s.angle[i]=float(angle_[i]);
-            s.velocity[i]=float(delta[i]/tau*200.0);
+    void publish_step(double sp, double sy) {
+        const double p = std::clamp(pitch_ + sp, -0.24, 0.24);
+        const double wp = (p - pitch_) / 0.005;
+        pitch_ = p;
+        yaw_ += sy;
+        const double wy = sy / 0.005;
+        const double ty = yaw_ * tau, tp = pitch_ * tau;
+        const double cy = std::cos(ty), sy_ = std::sin(ty), cp = std::cos(tp), sp_ = std::sin(tp);
+        // R = Rz(yaw) * Rx(pitch)
+        const double R[3][3] = {
+            { cy,  -sy_ * cp,  sy_ * sp_ },
+            { sy_,  cy * cp,  -cy * sp_  },
+            { 0.0,  sp_,       cp        }
+        };
+        MouseGyroSample s;
+        s.delta_ns = tick_ns;
+        s.sampling_number = tick_ + 1;
+        s.acceleration[0] = float(-R[2][0]);
+        s.acceleration[1] = float(-R[2][1]);
+        s.acceleration[2] = float(-R[2][2]);
+        s.velocity[0] = float(wp);
+        s.velocity[1] = 0.0f;
+        s.velocity[2] = float(wy);
+        s.angle[0] = float(pitch_);
+        s.angle[1] = 0.0f;
+        s.angle[2] = float(yaw_);
+        for (int r = 0; r < 3; ++r) {
+            for (int k = 0; k < 3; ++k) {
+                s.direction[3 * r + k] = float(R[k][r]);
+            }
         }
-        const double x=q_[0],y=q_[1],z=q_[2],w=q_[3];
-        // R(q)^T: sead's NinSixAxisSensorAddon transposes this back before
-        // PlayerCtrlData200Hz integrates local body rates with q*dq.
-        const float m[9]={float(1-2*(y*y+z*z)),float(2*(x*y+z*w)),float(2*(x*z-y*w)),
-                          float(2*(x*y-z*w)),float(1-2*(x*x+z*z)),float(2*(y*z+x*w)),
-                          float(2*(x*z+y*w)),float(2*(y*z-x*w)),float(1-2*(x*x+y*y))};
-        for(unsigned i=0;i<9;i++)s.direction[i]=m[i];
-        s.acceleration[0]=-m[2];s.acceleration[1]=-m[5];s.acceleration[2]=-m[8];
-        if(count_)head_=(head_+1)%16;
-        history_[head_]=s;count_=std::min(count_+1,16u);
+        if (count_) head_ = (head_ + 1) % 16;
+        history_[head_] = s;
+        count_ = std::min(count_ + 1, 16u);
     }
     void advance(uint64_t now) {
-        const uint64_t target=now/tick_ns;
-        const double zero[3]={};
-        if(!initialized_) { initialized_=true;tick_=target;publish(zero);return; }
-        if(target<=tick_)return;
-        // Keep catch-up bounded after load stalls. Preserve all queued movement
-        // in the orientation, but old samples outside the last 16 expire.
-        if(target-tick_>16) {
-            integrate(pending_);for(double& v:pending_)v=0;
-            tick_=target-16;count_=0;head_=0;
+        const uint64_t target = now / tick_ns;
+        if (!initialized_) {
+            initialized_ = true;
+            tick_ = target;
+            publish_step(0.0, 0.0);
+            return;
         }
-        while(tick_<target) {
-            ++tick_;integrate(pending_);publish(pending_);
-            for(double& v:pending_)v=0;
+        if (target <= tick_) return;
+        uint64_t steps = target - tick_;
+        if (steps > 16) {
+            steps = 16;
+            tick_ = target - 16;
+        }
+        const double sp = pending_pitch_ / double(steps);
+        const double sy = pending_yaw_ / double(steps);
+        pending_pitch_ = 0.0;
+        pending_yaw_ = 0.0;
+        while (tick_ < target) {
+            ++tick_;
+            publish_step(sp, sy);
         }
     }
 public:
-    void capture(bool on,uint64_t now) {
-        advance(now);captured_=on;
-    }
-    void move(int32_t dx,int32_t dy,double degrees_per_pixel,uint64_t now) {
+    void capture(bool on, uint64_t now) {
         advance(now);
-        if(!captured_ || !std::isfinite(degrees_per_pixel) || degrees_per_pixel<=0 || degrees_per_pixel>10)return;
-        // Preserve established direction signs: mouse up tilts up, right turns
-        // right. HID direction is inverse orientation, hence body rates have
-        // opposite signs to the former independent Euler-direction scalars.
-        pending_[0]+=double(dy)*degrees_per_pixel*tau/360.0;
-        pending_[1]-=double(dx)*degrees_per_pixel*tau/360.0;
+        captured_ = on;
     }
-    unsigned samples(unsigned sensor,uint64_t now,MouseGyroSample* out,unsigned capacity) {
-        if(sensor>=2 || !out || capacity==0)return 0;
-        advance(now);const unsigned n=std::min({capacity,count_,16u});
-        for(unsigned i=0;i<n;i++)out[i]=history_[(head_+16-i)%16];
+    void move(int32_t dx, int32_t dy, double degrees_per_pixel, uint64_t now) {
+        advance(now);
+        if (!captured_ || !std::isfinite(degrees_per_pixel) || degrees_per_pixel <= 0 || degrees_per_pixel > 10) return;
+        pending_pitch_ -= double(dy) * degrees_per_pixel / 360.0; // mouse up (-dy) -> positive dpitch
+        pending_yaw_ -= double(dx) * degrees_per_pixel / 360.0;   // mouse right (+dx) -> negative dyaw
+    }
+    unsigned samples(unsigned sensor, uint64_t now, MouseGyroSample* out, unsigned capacity) {
+        if (sensor >= 2 || !out || capacity == 0) return 0;
+        advance(now);
+        const unsigned n = std::min({capacity, count_, 16u});
+        for (unsigned i = 0; i < n; i++) out[i] = history_[(head_ + 16 - i) % 16];
         return n;
     }
-    MouseGyroSample sample(unsigned sensor,uint64_t now) {
-        MouseGyroSample s;samples(sensor,now,&s,1);return s;
+    MouseGyroSample sample(unsigned sensor, uint64_t now) {
+        MouseGyroSample s;
+        samples(sensor, now, &s, 1);
+        return s;
     }
 };
-bool read_mouse_gyro(unsigned sensor,MouseGyroSample& sample);
-unsigned read_mouse_gyro_states(unsigned sensor,MouseGyroSample* samples,unsigned capacity);
+bool read_mouse_gyro(unsigned sensor, MouseGyroSample& sample);
+unsigned read_mouse_gyro_states(unsigned sensor, MouseGyroSample* samples, unsigned capacity);
 } // namespace nx::plat

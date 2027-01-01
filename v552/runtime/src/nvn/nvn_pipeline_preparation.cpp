@@ -1,6 +1,7 @@
 #include "pipeline_preparation.h"
 #include "module_variant_cache.h"
 #include "pipeline_recipe_store.h"
+#include "latest_snapshot_writer.h"
 #include "nvn_pipeline_key.h"
 #include "nvn_shader_compile.h"
 #include "shader_cache_pack.h"
@@ -26,12 +27,16 @@ std::recursive_mutex& gpu_lock();
 namespace {
 using Store=PipelineRecipeStore<sizeof(PipelineKey)>;
 Store recorded;
+Store encountered;
 bool loaded=false,dirty=false,preparing=false,record_failed=false;
 uint64_t rejected=0;
 std::unordered_map<const ShaderInfo*,std::string> shader_digests;
+std::unordered_map<std::string,const ShaderInfo*> resident_shaders;
+std::unordered_map<const ShaderInfo*,const ShaderInfo*> resident_aliases;
+bool resident_on=false;
 bool record_on(){static const bool on=[](){const char* e=std::getenv("NX_PIPELINE_RECIPES");return e&&e[0]=='1';}();return on;}
-std::string path(){return plat::cache_root()+"/known-pipelines-v1.bin";}
-std::string settings(){
+std::string path(){return plat::graphics_cache_root()+"/known-pipelines-v1.bin";}
+std::string settings(bool legacy=false){
     std::string value=NX_PIPELINE_RECIPE_BUILD_ID;
     for(const char* name:{"NX_PIPELINE_LIBRARIES","NX_DYNAMIC_UBO","NX_SHARE_PIPELINE_LAYOUTS","NX_SHADER_INPUT_KEY","NX_INT_ATTRIBS",
         "NX_CLIP_Z_PATCH","NX_NO_CULL","NX_FLIP_WINDING","NX_NO_INERT_DEPTH_NOCULL","NX_EQUAL_ALWAYS",
@@ -39,6 +44,11 @@ std::string settings(){
         "NX_DEPTH_CLIP_CONTROL","NX_R11G11B10_EMULATE","NX_R11G11B10_NATIVE","NX_R11G11B10_RAW"}){
         value+='\n';value+=name;value+='=';const char* e=std::getenv(name);value+=e?e:"<absent>";
     }
+    if(!legacy){value+="\nrecipe-alpha-state-v1\nNX_ALPHA_TEST=";const char* e=std::getenv("NX_ALPHA_TEST");value+=e?e:"<absent>";}
+    // Dynamic recipes omit draw-time state. Never feed them to a static device,
+    // or interpret a static record as a fully specified dynamic draw snapshot.
+    if(const char* e=std::getenv("NX_DYNAMIC_PIPELINE_STATE");e&&!std::strcmp(e,"1"))
+        value+="\ndynamic-raster-depth-stencil-v1";
     return sha1_hex(value.data(),value.size());
 }
 bool read_file(const std::string& name,std::vector<uint8_t>& bytes,size_t cap){
@@ -54,9 +64,26 @@ bool atomic_write(const std::string& name,const std::vector<uint8_t>& bytes){
     if(ok){std::error_code error;std::filesystem::rename(std::filesystem::u8path(temporary),std::filesystem::u8path(name),error);ok=!error;}
     return ok;
 }
+bool decode_recipes(std::vector<uint8_t>& bytes,Store& target){
+    if(target.decode(bytes,settings()))return true;
+    Store legacy;
+    if(!legacy.decode(bytes,settings(true)))return false;
+    // Earlier identities did not track alpha compatibility. Local mixed builds
+    // recorded both baseline ALWAYS and explicit comparisons. Preserve recognized
+    // state and recompile it under the current versioned epilogue policy.
+    for(const auto& record:legacy.records()){
+        PipelineKey key{};std::memcpy(&key,record.state.data(),sizeof key);
+        if(key.color.alpha_test>8)return false;
+    }
+    const auto previous=path()+".legacy-"+sha1_hex(bytes.data(),bytes.size());
+    if(!std::filesystem::exists(std::filesystem::u8path(previous))&&!atomic_write(previous,bytes))return false;
+    bytes=legacy.encode(settings());target=std::move(legacy);
+    log("pipeline recipes: imported %zu legacy known combinations; undiscovered variants require new recording",target.records().size());
+    return true;
+}
 void load(){
     if(loaded)return;loaded=true;std::vector<uint8_t> bytes;
-    if(read_file(path(),bytes,Store::header_bytes+Store::limit*Store::record_bytes)&&!recorded.decode(bytes,settings()))
+    if(read_file(path(),bytes,Store::header_bytes+Store::limit*Store::record_bytes)&&!decode_recipes(bytes,recorded))
         log("pipeline recipes: old/corrupt/incompatible list ignored; existing file preserved until new recipes are saved");
 }
 const std::string& shader_digest(const ShaderInfo* shader){
@@ -65,7 +92,7 @@ const std::string& shader_digest(const ShaderInfo* shader){
 }
 bool valid_key(const PipelineKey& key){
     if(key.vs||key.fs||key.attrib_count>16||key.stream_count>16||key.color_count>8||key.topology>10||
-       key.depth_clamp>1||key.alpha_to_coverage>1||key.ufloat_colors>255)return false;
+       key.depth_clamp>1||key.alpha_to_coverage>1||key.ufloat_colors>255||key.color.alpha_test>8)return false;
     for(const auto& a:key.attribs)if(a.stream>15||a.offset>65535)return false;
     for(const auto& s:key.streams)if(s.stride>65535||s.divisor>1)return false;
     if(key.depth.depth_test>1||key.depth.depth_write>1||key.depth.stencil_test>1||
@@ -96,8 +123,43 @@ std::string receipt_identity(const std::vector<uint8_t>& recipes,const VkPhysica
     if(module_variants_on())text+=module_variant_cache_stamp();
     return sha1_hex(text.data(),text.size());
 }
+std::string completion_settings(const VkPhysicalDeviceProperties& props,const std::string& stamp){
+    Store empty;const auto context=receipt_identity(empty.encode(settings()),props);
+    if(context.empty()||stamp.empty())return {};
+    const auto value=context+"\ncompleted-v1\n"+stamp;return sha1_hex(value.data(),value.size());
 }
-std::string pipeline_module_compatibility(){static const std::string identity=settings();return identity;}
+bool read_completed(Store& completed,const VkPhysicalDeviceProperties& props,const std::string& stamp){
+    const auto identity=completion_settings(props,stamp);std::vector<uint8_t> data;
+    return !identity.empty()&&read_file(plat::graphics_cache_root()+"/prepared-pipelines-v1.bin",data,Store::header_bytes+Store::limit*Store::record_bytes)&&completed.decode(data,identity);
+}
+bool save_completed(const Store& completed,const VkPhysicalDeviceProperties& props){
+    const auto identity=completion_settings(props,pipeline_cache_file_stamp());
+    return !identity.empty()&&atomic_write(plat::graphics_cache_root()+"/prepared-pipelines-v1.bin",completed.encode(identity));
+}
+struct RecipeSnapshot {std::vector<Store::Record> records;std::string identity,file;};
+LatestSnapshotWriter<RecipeSnapshot>& recipe_writer(){
+    static LatestSnapshotWriter<RecipeSnapshot> writer([](RecipeSnapshot snapshot){
+        Store copy;for(const auto& recipe:snapshot.records)if(!copy.add(recipe))throw std::runtime_error("Invalid recipe snapshot");
+        if(!atomic_write(snapshot.file,copy.encode(snapshot.identity)))throw std::runtime_error("Recipe checkpoint write failed");
+    });return writer;
+}
+}
+const ShaderInfo* resident_pipeline_shader(const ShaderInfo* shader){
+    if(!resident_on||!shader)return shader;
+    auto cached=resident_aliases.find(shader);
+    if(cached!=resident_aliases.end())return cached->second;
+    const auto found=resident_shaders.find(shader->hash);
+    const ShaderInfo* result=shader;
+    if(found!=resident_shaders.end()&&found->second->stage==shader->stage&&
+       shader_digest(found->second)==shader_digest(shader))result=found->second;
+    // Only graphics compilation uses this alias; guest constants/control and
+    // descriptor binding always retain the real, immutable guest ShaderInfo.
+    resident_aliases.emplace(shader,result);
+    return result;
+}
+// Alpha epilogues already have distinct versioned module keys. Preserve the
+// prepared non-alpha module identities while versioning recipes separately.
+std::string pipeline_module_compatibility(){static const std::string identity=settings(true);return identity;}
 void pipeline_recipe_record(const PipelineKey& key,const ProgramLayout& layout){
     if(preparing||record_failed||!record_on()||!key.vs||key.vs->stage!=ShaderStage::Vertex||
        (key.fs&&key.fs->stage!=ShaderStage::Fragment)||!layout.layout)return;
@@ -111,60 +173,135 @@ void pipeline_recipe_record(const PipelineKey& key,const ProgramLayout& layout){
     std::memcpy(record.vertex.data(),key.vs->hash.data(),16);std::memcpy(record.vertex_digest.data(),shader_digest(key.vs).data(),40);
     if(key.fs){std::memcpy(record.fragment.data(),key.fs->hash.data(),16);std::memcpy(record.fragment_digest.data(),shader_digest(key.fs).data(),40);}
     const size_t before=recorded.records().size();if(!recorded.add(record)){++rejected;return;}
+    encountered.add(record);
     dirty|=before!=recorded.records().size();
     }catch(const std::exception& e){record_failed=true;log("pipeline recipes: recording disabled after allocation/read failure: %s",e.what());}
 }
 void pipeline_recipe_save(){
     if(preparing||!record_on()||!dirty)return;
     try{
-    const auto bytes=recorded.encode(settings());if(atomic_write(path(),bytes)){dirty=false;log("pipeline recipes: saved %zu known combinations, %llu rejected; no shader code or process pointers",recorded.records().size(),(unsigned long long)rejected);}
+    recipe_writer().submit({recorded.records(),settings(),path()});
+    if(recipe_writer().flush()){dirty=false;log("pipeline recipes: saved %zu known combinations, %llu rejected; no shader code or process pointers",recorded.records().size(),(unsigned long long)rejected);}
     else log("pipeline recipes: could not save list; previous list preserved");
     }catch(const std::exception& e){log("pipeline recipes: list not saved: %s",e.what());}
 }
-int prepare_known_pipelines(std::atomic<bool>& cancel,const std::function<void(PipelinePreparationProgress)>& report){
+void pipeline_recipe_checkpoint(){
+    if(preparing||!record_on()||!dirty)return;
+    static size_t count=0;
+    if(count==recorded.records().size())return;
+    static uint64_t last=plat::monotonic_ns();const auto now=plat::monotonic_ns();
+    if(now-last<30'000'000'000ull)return;last=now;
+    try{recipe_writer().submit({recorded.records(),settings(),path()});count=recorded.records().size();}
+    catch(const std::exception& e){log("pipeline recipes: checkpoint deferred: %s",e.what());}
+}
+void pipeline_recipe_cache_saved(const std::string& before,const std::string& after){
+    if(preparing||!record_on()||after.empty())return;
+    try{
+        VkPhysicalDeviceProperties props{};nx::vk::p_vkGetPhysicalDeviceProperties(vk_physical(),&props);
+        Store completed;read_completed(completed,props,before);
+        for(const auto& recipe:encountered.records())completed.add(recipe);
+        if(completed.records().empty())return;
+        if(save_completed(completed,props))log("pipeline preparation: checkpointed %zu confirmed native combinations",completed.records().size());
+    }catch(const std::exception& e){log("pipeline preparation: completion checkpoint deferred: %s",e.what());}
+}
+int prepare_known_pipelines(std::atomic<bool>& cancel,const std::function<void(PipelinePreparationProgress)>& report,bool resident){
     std::lock_guard guard(gpu_lock());preparing=true;
+    struct Restore {bool resident;~Restore(){if(resident)preparing=false;}} restore{resident};
+    if(resident){
+        const char* sharing=std::getenv("NX_SHARE_PIPELINE_LAYOUTS");
+        if(sharing&&sharing[0]=='0'){
+            log("resident pipelines: shared native layouts required; guest not started");return 3;
+        }
+    }
+    auto cancelled=[&](){
+        if(const char* file=std::getenv("NX_PIPELINE_PREPARATION_CANCEL")){
+            std::error_code error;if(std::filesystem::exists(std::filesystem::u8path(file),error))cancel=true;
+        }
+        return cancel.load();
+    };
     PipelinePreparationProgress progress;std::vector<uint8_t> bytes;
     if(!read_file(path(),bytes,Store::header_bytes+Store::limit*Store::record_bytes)){
         log("pipeline preparation: no known recipes yet; unseen pipelines remain first-use work");report(progress);return 0;
     }
-    Store recipes;if(!recipes.decode(bytes,settings())){log("pipeline preparation: incompatible/corrupt recipes skipped");return 3;}
-    progress.total=uint32_t(recipes.records().size());report(progress);if(!progress.total)return 0;
-    if(cancel)return 2;
+    if(cancelled())return 2;
+    Store recipes;if(!decode_recipes(bytes,recipes)){log("pipeline preparation: incompatible/corrupt recipes skipped");return 3;}
+    // ponytail: explicit route priority, not prediction or a larger resident set.
+    // Reuse the versioned recipe format and require every priority to be known.
+    Store prioritized;
+    if(resident){
+        if(const char* route=std::getenv("NX_PIPELINE_RESIDENT_ROUTE")){
+            std::vector<uint8_t> priority_bytes;
+            if(!*route||!read_file(route,priority_bytes,Store::header_bytes+Store::limit*Store::record_bytes)||
+               !prioritized.decode(priority_bytes,settings())||prioritized.records().empty()){
+                log("resident pipelines: invalid/incompatible route priority; guest not started");return 3;
+            }
+            for(const auto& recipe:prioritized.records())if(!recipes.contains(recipe)){
+                log("resident pipelines: route priority contains unknown recipes; guest not started");return 3;
+            }
+            const auto count=prioritized.records().size();
+            for(const auto& recipe:recipes.records())prioritized.add(recipe);
+            recipes=std::move(prioritized);
+            log("resident pipelines: %zu known route priorities before global fallback; resident bound unchanged",count);
+        }
+    }
+    const size_t cap=pipeline_capacity();
+    const size_t resident_limit=cap?std::min(size_t(512),cap):512;
+    progress.total=uint32_t(resident?std::min(recipes.records().size(),resident_limit):recipes.records().size());
+    report(progress);if(!progress.total)return 0;
+    if(cancelled())return 2;
     if(!pipeline_preparation_device_init())return 1;
     VkPhysicalDeviceProperties props{};nx::vk::p_vkGetPhysicalDeviceProperties(vk_physical(),&props);
     const std::string identity=receipt_identity(bytes,props);std::vector<uint8_t> receipt;
     // The driver's own cache load must accept existing data before a receipt can
     // skip work. Missing/deleted/rejected driver caches force actual rebuilding.
     pipeline_cache();
-    if(!module_variants_replay()&&!module_variants_verify()&&!identity.empty()&&pipeline_cache_loaded()&&read_file(plat::cache_root()+"/pipelines-ready-v1.txt",receipt,256)&&
+    if(!resident&&!module_variants_replay()&&!module_variants_verify()&&!identity.empty()&&pipeline_cache_loaded()&&read_file(plat::graphics_cache_root()+"/pipelines-ready-v1.txt",receipt,256)&&
        std::string(receipt.begin(),receipt.end())==identity){
-        progress.done=progress.total;report(progress);if(cancel)return 2;
+        Store completed;
+        if(!read_completed(completed,props,pipeline_cache_file_stamp()))save_completed(recipes,props);
+        progress.done=progress.total;report(progress);if(cancelled())return 2;
         log("pipeline preparation: known list already prepared for this device/driver and settings");return 0;
     }
-    std::unordered_map<std::string,std::unique_ptr<ShaderInfo>> shaders;
+    Store completed;
+    if(!resident&&!module_variants_replay()&&!module_variants_verify()&&pipeline_cache_loaded())read_completed(completed,props,pipeline_cache_file_stamp());
+    uint32_t reused=0;
+    // Native caches keep these pointers, including when preparation throws.
+    static std::vector<std::unique_ptr<ShaderInfo>> owned;
+    std::unordered_map<std::string,const ShaderInfo*> shaders;
     if(!module_variants_replay()&&!module_variants_verify())module_variants_begin();
     uint64_t shader_bytes=0;
     auto shader=[&](const std::array<char,16>& name,const std::array<char,40>& expected,ShaderStage stage)->const ShaderInfo*{
         const std::string hash(name.data(),name.size());const std::string digest(expected.data(),expected.size());
         const std::string id=hash+digest;
-        auto found=shaders.find(id);if(found!=shaders.end())return found->second.get();
-        if(shaders.size()>=2048)return nullptr;
+        auto found=shaders.find(id);if(found!=shaders.end())return found->second;
+        if(shaders.size()>=Store::limit*2)return nullptr;
         std::string raw,resources;std::vector<uint8_t> fallback;
         if(!read_packed_shader(hash,raw,resources)&&!read_compiled_shader(hash,raw,resources)){
             if(!read_file(plat::cache_root()+"/spirv/"+hash+".spv",fallback,8<<20))return nullptr;
             raw.assign(reinterpret_cast<const char*>(fallback.data()),fallback.size());
         }
-        if(raw.empty()||raw.size()%4||raw.size()>(8<<20)||shader_bytes+raw.size()>(128ull<<20)||sha1_hex(raw.data(),raw.size())!=digest)return nullptr;
+        if(raw.empty()||raw.size()%4||raw.size()>(8<<20)||sha1_hex(raw.data(),raw.size())!=digest)return nullptr;
         auto info=std::make_unique<ShaderInfo>();info->hash=hash;info->spirv.resize(raw.size()/4);std::memcpy(info->spirv.data(),raw.data(),raw.size());
         std::string error;if(!reflect_spirv(info->spirv.data(),info->spirv.size(),info->refl,&error)||info->refl.stage!=stage||info->refl.bindings.size()>128||info->refl.inputs.size()>64||info->refl.outputs.size()>64)return nullptr;
-        info->stage=stage;shader_bytes+=raw.size();const auto* result=info.get();shaders.emplace(id,std::move(info));return result;
+        info->stage=stage;retain_shader_code(*info);
+        const uint64_t resident=retained_shader_bytes(info.get());
+        if(shader_bytes+resident>(128ull<<20)){release_retained_shader_code(info.get());return nullptr;}
+        shader_bytes+=resident;const auto* result=info.get();
+        owned.push_back(std::move(info));shaders.emplace(id,result);return result;
     };
     // Shader objects stay alive until this preparation-only process exits, so
     // native module/layout cache keys cannot be reused for another ShaderInfo.
     // Per-recipe retirement below keeps native pipeline/module LRUs bounded.
-    static std::vector<std::unique_ptr<ShaderInfo>> owned;
+    auto retain=[&](){
+        for(auto& pair:shaders){
+            if(resident)resident_shaders.emplace(pair.second->hash,pair.second);
+        }
+    };
+    uint64_t last_checkpoint=plat::monotonic_ns();
     for(const auto& recipe:recipes.records()){
-        if(cancel){pipeline_cache_save();for(auto& pair:shaders)owned.push_back(std::move(pair.second));return 2;}
+        if(progress.done>=progress.total)break;
+        if(cancelled()){pipeline_cache_save();if(!resident)save_completed(completed,props);retain();return 2;}
+        if(completed.contains(recipe)){++reused;++progress.done;report(progress);continue;}
         PipelineKey key{};std::memcpy(&key,recipe.state.data(),sizeof key);
         if(!valid_key(key)){++progress.skipped;++progress.done;report(progress);continue;}
         key.vs=shader(recipe.vertex,recipe.vertex_digest,ShaderStage::Vertex);
@@ -173,20 +310,39 @@ int prepare_known_pipelines(std::atomic<bool>& cancel,const std::function<void(P
         if(!key.vs||(fragment&&!key.fs)){++progress.skipped;++progress.done;report(progress);continue;}
         std::vector<const ShaderInfo*> stages{key.vs};if(key.fs)stages.push_back(key.fs);
         const auto& layout=program_layout(stages);
-        if(layout.layout&&graphics_pipeline(key,layout))++progress.built;else ++progress.failed;
-        nx::g_frame.fetch_add(17);pipeline_begin_submit();
+        if(layout.layout&&graphics_pipeline(key,layout)){++progress.built;completed.add(recipe);}else ++progress.failed;
+        if(!resident)nx::g_frame.fetch_add(17);
+        pipeline_begin_submit();
         ++progress.done;report(progress);
-        if(progress.done%64==0)pipeline_cache_save();
+        if(progress.done%64==0&&plat::monotonic_ns()-last_checkpoint>=2'000'000'000ull){
+            pipeline_cache_save();if(!resident)save_completed(completed,props);last_checkpoint=plat::monotonic_ns();
+        }
     }
-    pipeline_cache_save();for(auto& pair:shaders)owned.push_back(std::move(pair.second));
-    if(cancel)return 2; // Cancel during the last build must still prevent launch.
+    pipeline_cache_save();retain();
+    if(resident){
+        resident_on=true;
+        log("resident pipelines: %u/%u built in this process, %u unavailable, %u failed; %.2f MiB shader backing; disk receipts not residency proof; no guest frames advanced",
+            progress.built,progress.total,progress.skipped,progress.failed,double(shader_bytes)/(1<<20));
+        if(cancelled())return 2;
+        return progress.failed||progress.skipped?3:0;
+    }
+    if(cancelled()){save_completed(completed,props);return 2;} // No full receipt on cancel.
     const bool complete=!progress.failed&&!progress.skipped&&pipeline_cache_persisted()&&module_variants_save();
     module_variants_log();
+    if(!module_variants_replay()&&!module_variants_verify())save_completed(completed,props);
+    log("pipeline preparation: reused %u confirmed combinations, newly built %u",reused,progress.built);
     const auto final_identity=receipt_identity(bytes,props);
+    if(cancelled())return 2;
     const bool saved=!module_variants_replay()&&complete&&!final_identity.empty()&&
-        atomic_write(plat::cache_root()+"/pipelines-ready-v1.txt",std::vector<uint8_t>(final_identity.begin(),final_identity.end()));
+        atomic_write(plat::graphics_cache_root()+"/pipelines-ready-v1.txt",std::vector<uint8_t>(final_identity.begin(),final_identity.end()));
     log("pipeline preparation: %u/%u done, %u built, %u unavailable, %u failed; shader backing %.2f MiB; %s",
         progress.done,progress.total,progress.built,progress.skipped,progress.failed,double(shader_bytes)/(1<<20),saved?"receipt saved":complete?"complete; next run rechecks shaders":"incomplete; no completion receipt");
+#ifdef NX_PIPELINE_PREPARATION_FIXTURE
+    // Exercise the normal-close metadata restamp without booting the guest.
+    if(std::getenv("NX_PREPARE_EXIT_CHECKPOINT_FIXTURE")){
+        preparing=false;encountered=completed;pipeline_cache();pipeline_cache_save();
+    }
+#endif
     return complete?0:3;
 }
 }

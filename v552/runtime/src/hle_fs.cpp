@@ -25,12 +25,28 @@
 #include "recomp_paths.h"
 #include "nvn/resource_stall_profile.h"
 #include "aoc_content.h"
+#include "mounted_content_path.h"
+#include "romfs_mods.h"
+#include "file_metadata_ledger.h"
+#include "file_metadata_profile.h"
 
 namespace fs = std::filesystem;
 
 namespace nx {
 
 namespace {
+
+bool metadata_fast(){static const bool on=[](){const char* e=std::getenv("NX_FS_METADATA_FAST");return e&&e[0]=='1'&&!e[1];}();return on;}
+bool metadata_timing(){static const bool on=[](){const char* e=std::getenv("NX_FS_METADATA_TIMING");return e&&e[0]=='1'&&!e[1];}();return on;}
+std::mutex metadata_lock;
+FileMetadataLedger metadata_ledger;
+class MetadataScope {
+    FileMetadataKind kind_;uint64_t begin_=0;
+public:
+    explicit MetadataScope(FileMetadataKind kind):kind_(kind){if(metadata_timing())begin_=plat::monotonic_ns();}
+    ~MetadataScope(){if(!begin_)return;const auto end=plat::monotonic_ns();
+        if(end>=begin_){std::lock_guard guard(metadata_lock);metadata_ledger.add(g_frame.load(),kind_,end-begin_);}}
+};
 
 // NX_TRACE_FS=1: every file the game opens (and the ones it looks for and does not find).
 bool trace_fs() {
@@ -55,7 +71,7 @@ constexpr uint32_t kReadFailed = (4001u << 9) | 2;
 constexpr uint32_t kReadOnly = (6300u << 9) | 2;  // unsupported operation on this filesystem
 
 std::mutex g_fs;
-struct Mount { fs::path root; bool read_only; };
+struct Mount { fs::path root; bool read_only; MountedContentPath bound; bool romfs = false; };
 std::map<std::string, Mount> g_mounts;
 // Open files: shared so a read in progress survives a close from another thread. Reads run outside g_fs (which
 // only guards the tables): one global lock made every streaming thread (Bink animations, FMOD banks) wait behind
@@ -117,16 +133,23 @@ fs::path resolve(const std::string& guest, bool writing = false) {
     if (writing && it->second.read_only) return {};
     std::string rest = guest.substr(colon + 1);
     while (!rest.empty() && (rest[0] == '/' || rest[0] == '\\')) rest.erase(0, 1);
-    return aoc::contained(it->second.root, rest);
+    if (it->second.romfs) {
+        auto path = romfs_mods().resolve(it->second.bound, rest);
+        if (path.empty()) log("mods: rejected RomFS path %s", guest.c_str());
+        return path;
+    }
+    return metadata_fast()?it->second.bound.resolve(rest):aoc::contained(it->second.root, rest);
 }
 
-bool mount(const std::string& name, const fs::path& p, bool read_only = false) {
+bool mount(const std::string& name, const fs::path& p, bool read_only = false, bool romfs = false) {
     if (name.empty() || name.size() > 15 || name == "." || name == ".." ||
             name.find_first_of(":/\\ ") != std::string::npos) return false;
     std::error_code ec;
     if (!read_only) fs::create_directories(p, ec);
     if (ec || !fs::is_directory(p, ec) || ec) return false;
-    g_mounts[name] = {p, read_only};
+    MountedContentPath bound;if(!bound.bind(p))return false;
+    if (romfs) (void)romfs_mods_identity();
+    g_mounts[name] = {p, read_only, std::move(bound), romfs};
     log("fs: mounted %s: -> %s", name.c_str(), p.string().c_str());
     return true;
 }
@@ -140,7 +163,7 @@ void QueryMountRomCacheSize(CPU& c) {
 
 void MountRom(CPU& c) {
     std::lock_guard lk(g_fs);
-    c.x[0] = mount(cstr(c.x[0]), data_root() / "extract" / "romfs", true) ? kOk : kPathNotFound;
+    c.x[0] = mount(cstr(c.x[0]), data_root() / "extract" / "romfs", true, true) ? kOk : kPathNotFound;
 }
 
 void QueryMountAddOnContentCacheSize(CPU& c) {
@@ -238,6 +261,7 @@ void CreateDirectory(CPU& c) {
 }
 
 void GetEntryType(CPU& c) {  // (DirectoryEntryType* out, path)
+    MetadataScope timing(FileMetadataKind::Entry);
     std::lock_guard lk(g_fs);
     fs::path p = resolve(cstr(c.x[1]));
     if (find_virtual(p)) {
@@ -246,6 +270,11 @@ void GetEntryType(CPU& c) {  // (DirectoryEntryType* out, path)
         return;
     }
     std::error_code ec;
+    if(metadata_fast()){
+        const auto status=p.empty()?fs::file_status{}:fs::status(p,ec);
+        if(ec||!fs::exists(status)){c.x[0]=kPathNotFound;return;}
+        st<uint32_t>(c.x[0],fs::is_directory(status)?0:1);c.x[0]=kOk;return;
+    }
     if (p.empty() || !fs::exists(p, ec)) {
         c.x[0] = kPathNotFound;
         return;
@@ -255,6 +284,7 @@ void GetEntryType(CPU& c) {  // (DirectoryEntryType* out, path)
 }
 
 void OpenFile(CPU& c) {  // (FileHandle* out, path, int mode: 1 read, 2 write, 4 append)
+    MetadataScope timing(FileMetadataKind::Open);
     std::lock_guard lk(g_fs);
     std::string guest = cstr(c.x[1]);
     int mode = int(c.x[2]);
@@ -282,6 +312,7 @@ void OpenFile(CPU& c) {  // (FileHandle* out, path, int mode: 1 read, 2 write, 4
     }
     FILE* f = plat::fopen_utf8(utf8(p), (mode & 2) ? "r+b" : "rb");
     if (!f) {
+        log("fs: cannot open %s (%s); no fallback", guest.c_str(), utf8(p).c_str());
         c.x[0] = kPathNotFound;
         return;
     }
@@ -299,11 +330,16 @@ std::shared_ptr<File> open_file(uint64_t h) {
 }
 
 void CloseFile(CPU& c) {
-    std::lock_guard lk(g_fs);
-    g_files.erase(c.x[0]);
+    MetadataScope timing(FileMetadataKind::Close);
+    if(!metadata_fast()){std::lock_guard lk(g_fs);g_files.erase(c.x[0]);return;}
+    std::shared_ptr<File> closed;
+    {std::lock_guard lk(g_fs);auto it=g_files.find(c.x[0]);
+        if(it!=g_files.end()){closed=std::move(it->second);g_files.erase(it);}}
+    // Closing/flushing this stream does not need to block unrelated file handles.
 }
 
 void GetFileSize(CPU& c) {  // (s64* out, FileHandle)
+    MetadataScope timing(FileMetadataKind::Size);
     auto file = open_file(c.x[1]);
     if (!file) {
         c.x[0] = kTargetNotFound;
@@ -444,6 +480,7 @@ void FlushFile(CPU& c) {
 // ---- directories ----------------------------------------------------------------------------------------------
 
 void OpenDirectory(CPU& c) {  // (DirectoryHandle* out, path, int mode: 1 dirs, 2 files)
+    MetadataScope timing(FileMetadataKind::Directory);
     std::lock_guard lk(g_fs);
     fs::path p = resolve(cstr(c.x[1]));
     int mode = int(c.x[2]);
@@ -453,7 +490,19 @@ void OpenDirectory(CPU& c) {  // (DirectoryHandle* out, path, int mode: 1 dirs, 
         return;
     }
     Dir d;
-    for (auto& e : fs::directory_iterator(p, ec)) {
+    const auto guest = cstr(c.x[1]);
+    const auto colon = guest.find(':');
+    const auto mounted = g_mounts.find(guest.substr(0, colon));
+    std::vector<fs::directory_entry> entries;
+    if (mounted != g_mounts.end() && mounted->second.romfs) {
+        auto relative = guest.substr(colon + 1);
+        while (!relative.empty() && (relative[0] == '/' || relative[0] == '\\')) relative.erase(0, 1);
+        if (!romfs_mods().list(mounted->second.bound, relative, entries)) { c.x[0] = kPathNotFound; return; }
+    } else {
+        for (auto& e : fs::directory_iterator(p, ec)) entries.push_back(e);
+        if (ec) { c.x[0] = kPathNotFound; return; }
+    }
+    for (auto& e : entries) {
         bool dir = e.is_directory();
         if ((dir && (mode & 1)) || (!dir && (mode & 2))) d.entries.push_back(e);
     }
@@ -606,7 +655,11 @@ void add_virtual_file(const std::string& path, std::string data) {
 }
 
 std::string read_game_file(const std::string& relative_to_romfs) {
-    FILE* f = plat::fopen_utf8(utf8(data_root() / "extract" / "romfs" / fs::u8path(relative_to_romfs)), "rb");
+    MountedContentPath base;
+    if (!base.bind(data_root() / "extract" / "romfs")) return {};
+    const auto path = romfs_mods().resolve(base, relative_to_romfs);
+    if (path.empty()) log("mods: read_game_file rejected path %s", relative_to_romfs.c_str());
+    FILE* f = path.empty() ? nullptr : plat::fopen_utf8(utf8(path), "rb");
     if (trace_env(relative_to_romfs)) log("fs: read_game_file(%s) -> %s", relative_to_romfs.c_str(), f ? "open" : "missing");
     if (!f) return {};
     std::string s;
@@ -616,5 +669,56 @@ std::string read_game_file(const std::string& relative_to_romfs) {
     std::fclose(f);
     return s;
 }
+
+void file_metadata_profile_save(){
+    const char* path=std::getenv("NX_FS_METADATA_CSV");if(!metadata_timing()||!path||!*path)return;
+    std::vector<FileMetadataFrame> frames;uint64_t calls=0,total=0;
+    {std::lock_guard guard(metadata_lock);frames=metadata_ledger.snapshot();calls=metadata_ledger.operations;total=metadata_ledger.total_ns;}
+    FILE* file=plat::fopen_utf8(path,"wb");if(!file){log("file metadata: could not write timing report");return;}
+    std::fprintf(file,"completion_frame,completed_wall_ms,open_calls,open_ms,entry_calls,entry_ms,size_calls,size_ms,close_calls,close_ms,directory_calls,directory_ms\n");
+    for(const auto& frame:frames){
+        std::fprintf(file,"%llu,%.6f",(unsigned long long)frame.frame,double(frame.total())/1e6);
+        for(unsigned i=0;i<unsigned(FileMetadataKind::Count);++i)std::fprintf(file,",%llu,%.6f",(unsigned long long)frame.calls[i],double(frame.ns[i])/1e6);
+        std::fputc('\n',file);
+    }
+    const bool written=!std::ferror(file);const bool closed=std::fclose(file)==0;
+    log("file metadata: %s %zu peak completion-frame records, %llu operations, %.3f ms completed wall work; fast path %s; operations on different threads may overlap; read payload timing remains separate",
+        written&&closed?"saved":"failed to save",frames.size(),(unsigned long long)calls,double(total)/1e6,metadata_fast()?"on":"off");
+}
+
+#ifdef NX_PIPELINE_PREPARATION_FIXTURE
+int file_metadata_fixture(){
+    const char* directory=std::getenv("NX_FS_FIXTURE_ROOT");if(!directory||!*directory)throw std::runtime_error("Missing isolated FS fixture root");
+    auto require=[](bool ok,const char* message){if(!ok)throw std::runtime_error(message);};
+    const auto root=fs::u8path(directory);require(!fs::exists(root),"Preserve existing FS fixture");
+    fs::create_directories(root/"sub");
+    FILE* seed=plat::fopen_utf8(utf8(root/"file.bin"),"wb");require(seed,"Seed open");
+    require(std::fwrite("0123456789",1,10,seed)==10&&std::fclose(seed)==0,"Seed bytes");
+    require(mount("fixture",root,true)&&mount("writable",root,false),"Mount binding");
+    CPU c{};uint64_t handle=0;int64_t size=-1;uint32_t type=9;
+    auto ptr=[](auto* value){return uint64_t(reinterpret_cast<uintptr_t>(value));};
+    c.x[0]=ptr(&type);c.x[1]=ptr("fixture:/file.bin");GetEntryType(c);require(c.x[0]==kOk&&type==1,"File type");
+    c.x[0]=ptr(&type);c.x[1]=ptr("fixture:/sub");GetEntryType(c);require(c.x[0]==kOk&&type==0,"Directory type");
+    c.x[0]=ptr(&type);c.x[1]=ptr("fixture:/missing");GetEntryType(c);require(c.x[0]==kPathNotFound,"Missing type");
+    c.x[0]=ptr(&handle);c.x[1]=ptr("fixture:/../escape");c.x[2]=1;OpenFile(c);require(c.x[0]==kPathNotFound,"Parent path denial");
+    c.x[0]=ptr(&handle);c.x[1]=ptr("fixture:/file.bin");c.x[2]=2;OpenFile(c);require(c.x[0]==kPathNotFound,"Read-only write denial");
+    c.x[0]=ptr(&handle);c.x[1]=ptr("fixture:/file.bin");c.x[2]=1;OpenFile(c);require(c.x[0]==kOk,"Read-only open");
+    auto held=open_file(handle);require(bool(held),"Open lifetime");
+    require(plat::fseek64(held->f,3,SEEK_SET)==0,"Seek seed");
+    c.x[0]=ptr(&size);c.x[1]=handle;GetFileSize(c);require(c.x[0]==kOk&&size==10&&plat::ftell64(held->f)==3,"Read-only size and unchanged position");
+    FILE* append=plat::fopen_utf8(utf8(root/"file.bin"),"ab");require(append,"External append open");
+    require(std::fwrite("abc",1,3,append)==3&&std::fclose(append)==0,"External append");
+    c.x[0]=ptr(&size);c.x[1]=handle;GetFileSize(c);require(c.x[0]==kOk&&size==13&&plat::ftell64(held->f)==3,"Size reflects external growth");
+    c.x[0]=handle;CloseFile(c);require(!open_file(handle)&&std::fgetc(held->f)=='3',"Close preserves in-flight reader");held.reset();
+    c.x[0]=ptr(&handle);c.x[1]=ptr("writable:/file.bin");c.x[2]=2;OpenFile(c);require(c.x[0]==kOk,"Writable open");
+    held=open_file(handle);require(plat::fseek64(held->f,0,SEEK_END)==0,"Writable seek");
+    require(std::fwrite("xx",1,2,held->f)==2,"Buffered write");
+    c.x[0]=ptr(&size);c.x[1]=handle;GetFileSize(c);require(c.x[0]==kOk&&size==15&&plat::ftell64(held->f)==15,"Writable flush and position");
+    c.x[0]=handle;CloseFile(c);held.reset();
+    file_metadata_profile_save();
+    log("PASS file metadata HLE: readonly mount, file/directory/missing type, traversal/write denial, stream-position parity, external growth, writable flush and in-flight close; fast=%d; no guest boot",int(metadata_fast()));
+    return 0;
+}
+#endif
 
 }  // namespace nx

@@ -24,11 +24,20 @@ VkSamplerAddressMode vk_wrap(uint32_t w) {  // NVN: 0 clamp, 1 repeat, 2 mirror 
     }
 }
 
+bool mirror_clamp_wrap(uint32_t w) { return w >= 2 && w <= 4; }
+
 }  // namespace
 
 // ---- samplers -------------------------------------------------------------------------------------------------------
 
 VkSampler sampler_for(const SamplerInfo& s, bool shadow) {
+    // Never substitute CLAMP_TO_EDGE for NVN mirror-clamp modes: without the
+    // advertised/enabled KHR extension or core feature the sampler is invalid.
+    if((mirror_clamp_wrap(s.wrap[0])||mirror_clamp_wrap(s.wrap[1])||mirror_clamp_wrap(s.wrap[2]))&&
+       !vk_mirror_clamp_to_edge()){
+        log("nvn/vk: mirror-clamp sampler requested without VK_KHR_sampler_mirror_clamp_to_edge");
+        gpu_hung("mirror-clamp sampler unsupported by device");
+    }
     // Asked per texture binding of every draw: the key is the state's bytes and the flag (what the std::string key
     // of before held, compared the same way), hashed; no allocation on a hit.
     using Key = ByteKey<sizeof(SamplerInfo) + 1>;

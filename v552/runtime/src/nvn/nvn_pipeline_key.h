@@ -1,5 +1,7 @@
 #pragma once
 #include "nvn_pipeline.h"
+#include "nvn_alpha_test.h"
+#include "nvn_fast6_eds3.h"
 #include <algorithm>
 namespace nx::nvn {
 // DepthStencilInfo carries one alignment gap after its three byte flags. NVN
@@ -26,8 +28,9 @@ inline ByteKey<sizeof(PipelineKey)> canonical_pipeline_key(const PipelineKey& ke
     }
     // stream_count is not consulted: bindings are selected by the attributes.
     effective.stream_count = 0;
-    // The current Vulkan encoder has neither an alpha test nor a logic op.
-    effective.color.alpha_test = effective.color.logic_op = 0;
+    // Alpha test selects a fragment epilogue. The reference remains dynamic.
+    effective.color.alpha_test = alpha_function(key.color.alpha_test)==8?0:alpha_function(key.color.alpha_test);
+    effective.color.logic_op = 0;
     effective.depth.depth_test=key.depth.depth_test?1:0;
     effective.depth.depth_write=key.depth.depth_write?1:0;
     effective.depth.stencil_test=key.depth.stencil_test?1:0;
@@ -61,6 +64,38 @@ inline ByteKey<sizeof(PipelineKey)> canonical_pipeline_key(const PipelineKey& ke
                 effective.blend[i] = {};
                 effective.ufloat_colors &= ~(1u << i);
             }
+        }
+    }
+    if(vk_dynamic_pipeline_state()){
+        // Actual values are set before EVERY original draw, never read from the
+        // pipeline cache entry. Preserve shader/attachment state.
+        effective.depth={};
+        effective.polygon.cull=effective.polygon.front=effective.polygon.offset_enables=0;
+        // [FAST6-EDS3] Zero fields driven dynamically via EDS3 / dynamic vertex input.
+        const Fast6Eds3State& eds3 = fast6_eds3();
+        if (eds3.polygon_mode) effective.polygon.mode = 0;
+        if (eds3.depth_clamp_enable) effective.depth_clamp = 0;
+        if (eds3.alpha_to_coverage_enable) effective.alpha_to_coverage = 0;
+        if (eds3.color_blend_enable) {
+            for (size_t i = 0; i < 8; ++i) effective.color.blend_enable[i] = 0;
+        }
+        if (eds3.color_blend_equation) {
+            for (size_t i = 0; i < 8; ++i) effective.blend[i] = {};
+            effective.ufloat_colors = 0;
+        }
+        if (eds3.color_write_mask) {
+            for (size_t i = 0; i < 8; ++i) effective.mask.mask[i] = 0;
+        }
+        if (eds3.vertex_input) {
+            // Preserve ONLY vertex_int_kind (0=float, 1=uint, 2=sint) per used
+            // location because patch_int_inputs() modifies the vertex shader SPIR-V.
+            for (size_t i = 0; i < 16; ++i) {
+                effective.attribs[i] = {};
+                if (i < key.attrib_count && attributes_used[i])
+                    effective.attribs[i].format = vertex_int_kind(key.attribs[i].format);
+                effective.streams[i] = {};
+            }
+            effective.attrib_count = 0;
         }
     }
     ByteKey<sizeof(PipelineKey)> result;

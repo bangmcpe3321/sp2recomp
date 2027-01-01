@@ -5,13 +5,12 @@
 // inline uniform updates (UpdateUniformBuffer, which invalidates what it overlaps) and compute results (ranges a
 // dispatch writes are read from their written copy, nvn_written.cpp, and invalidated here): a copy made once can
 // serve every later draw of the submit that binds the same bytes.
-#include <algorithm> // PATCH-UPLOAD-INVALIDATION-RANGE
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <map>
-#include <memory_resource>
+#include <vector>
 
 #include "nvn_draw_state.h"
 #include "upload_range_filter.h"
@@ -23,6 +22,51 @@
 #include "stream_upload_copy.h"
 #include "upload_invalidation_bounds.h"
 #include "cpu_upload_revalidation.h"
+#include "nvn_parallel_replay.h"
+#include "handle_invalidation.h"
+#include "nvn_write_watch.h"
+
+namespace nx::nvn {
+
+bool upload_ring_is_uncached_wc();  // defined in nvn_frames.cpp
+
+uint64_t g_vb_ib_epoch = 1;
+namespace {
+uint64_t g_vb_ib_page_bloom[64] = {};
+bool g_vb_ib_bloom_all = false;
+inline uint32_t vb_ib_page_bit(uintptr_t page) {
+    return uint32_t(((page ^ (page >> 12)) * 0x9E3779B97F4A7C15ull) >> 52) & 4095u;
+}
+}  // namespace
+
+void vb_ib_hint_mark_pages(const uint8_t* p, uint64_t size) {
+    if (!p || !size) return;
+    const uintptr_t begin = reinterpret_cast<uintptr_t>(p);
+    if (size - 1 > UINTPTR_MAX - begin) { g_vb_ib_bloom_all = true; return; }
+    const uintptr_t first = begin >> 12;
+    const uintptr_t last = (begin + size - 1) >> 12;
+    if (last - first >= 1024) { g_vb_ib_bloom_all = true; return; }
+    for (uintptr_t page = first; page <= last; ++page) {
+        const uint32_t bit = vb_ib_page_bit(page);
+        g_vb_ib_page_bloom[bit >> 6] |= 1ull << (bit & 63);
+    }
+}
+
+bool vb_ib_pages_may_overlap(uintptr_t begin, uint64_t size) {
+    if (g_vb_ib_bloom_all) return true;
+    if (!size) return false;
+    if (size - 1 > UINTPTR_MAX - begin) return true;
+    const uintptr_t first = begin >> 12;
+    const uintptr_t last = (begin + size - 1) >> 12;
+    if (last - first >= 1024) return true;
+    for (uintptr_t page = first; page <= last; ++page) {
+        const uint32_t bit = vb_ib_page_bit(page);
+        if (g_vb_ib_page_bloom[bit >> 6] & (1ull << (bit & 63))) return true;
+    }
+    return false;
+}
+
+}  // namespace nx::nvn
 
 namespace nx::nvn::replay {
 
@@ -32,301 +76,421 @@ struct Entry {
     uint64_t size = 0, padded = 0;
     Upload upload;
 };
-// By host address; several sizes of one address are rare, so the latest one is kept.
-// Recycle same-sized map nodes within this submit instead of sending every
-// insertion/erasure to the system heap. Reset the fixed ~520 KiB metadata pool
-// after clearing the map; overflow nodes use the original system allocator.
-// Upload storage and its submission lifetime are completely independent.
-UploadNodeResource g_copy_nodes;
-std::pmr::map<const uint8_t*, Entry> g_copies{&g_copy_nodes};
-uint64_t g_saved = 0, g_copied = 0;
-uint64_t g_largest_copy = 0; // PATCH-UPLOAD-INVALIDATION-RANGE: conservative until submit reset
-uint64_t g_invalidate_calls = 0, g_invalidate_visits = 0;
-UploadRangeFilter g_range_filter;
-UploadInvalidationBounds g_invalidation_bounds;
-uint64_t g_invalidation_bounds_tightened=0;
-uint64_t g_cpu_revalidation_checks=0,g_cpu_revalidation_retained=0,g_cpu_revalidation_bytes=0;
-// Diagnostic only. A later write may erase a retained snapshot before use.
-// Track one pending 64 KiB source, counting only its first full canonical hit.
-// Interleaved sources can undercount. Never use this to decide cache validity.
-const uint8_t* g_pending_uniform_block=nullptr;
-uint64_t g_revalidated_block_hits=0;
-inline void note_canonical_hit(const uint8_t* p,uint64_t size){
-    if(size==65536 && p==g_pending_uniform_block){
-        ++g_revalidated_block_hits;
-        g_pending_uniform_block=nullptr;
+
+// Single-page fast-path wrapper for the submit's monotone page filter.
+class FastUploadRangeFilter {
+    static constexpr unsigned PageShift = 12, BitCount = 1u << 17;
+    std::array<uint64_t, BitCount / 64> bits_{};
+    bool unknown_ = false;
+    static unsigned bit(uintptr_t page) {
+        return unsigned((page ^ (page >> 17)) * 0x9e3779b97f4a7c15ull) & (BitCount - 1);
     }
-}
-uint64_t g_invalidate_rejected=0,g_subrange_hits=0;
-uint64_t g_alternate_hits=0,g_canonical_preserved=0;
-// Read-only empty bindings may share an immutable zero upload during a submit.
-// This borrows ring storage, just like ordinary copied data; every ring reset
-// invalidates it through dedup_reset. Writable bindings still allocate privately.
-Upload g_zero_upload{};
-uint64_t g_zero_capacity=0;
-uint64_t g_zero_requests=0,g_zero_reuses=0,g_zero_fill_bytes=0,g_zero_saved_bytes=0;
+public:
+    void reset() { bits_.fill(0); unknown_ = false; }
+    inline void add(uintptr_t begin, uint64_t size) {
+        if (!size) return;
+        if (size - 1 > UINTPTR_MAX - begin) { unknown_ = true; return; }
+        const uintptr_t first = begin >> PageShift, last = (begin + size - 1) >> PageShift;
+        if (first == last) {
+            const unsigned at = bit(first);
+            bits_[at >> 6] |= uint64_t(1) << (at & 63);
+            return;
+        }
+        if (last - first >= 16384) { unknown_ = true; return; }
+        for (uintptr_t page = first;; ++page) {
+            const unsigned at = bit(page);
+            bits_[at >> 6] |= uint64_t(1) << (at & 63);
+            if (page == last) break;
+        }
+    }
+    bool may_overlap(uintptr_t begin, uint64_t size) const {
+        if (!size) return false;
+        if (unknown_ || size - 1 > UINTPTR_MAX - begin) return true;
+        const uintptr_t first = begin >> PageShift, last = (begin + size - 1) >> PageShift;
+        if (first == last) {
+            const unsigned at = bit(first);
+            return (bits_[at >> 6] & (uint64_t(1) << (at & 63))) != 0;
+        }
+        if (last - first >= 256) return true;
+        for (uintptr_t page = first;; ++page) {
+            const unsigned at = bit(page);
+            if (bits_[at >> 6] & (uint64_t(1) << (at & 63))) return true;
+            if (page == last) break;
+        }
+        return false;
+    }
+};
 
-
-// In front of the map (a tree walk per bound buffer of every draw, and most are hits): a slot per address hash with a
-// canonical snapshot plus the last incompatible padded variant at that address. The map retains the largest
-// source payload: alternating smaller zero-padded bindings must not displace a reusable larger copy. Every
-// variant reads a subset of the canonical source interval, so its exact invalidation clears both front entries.
+// Direct-mapped front cache in front of the flat exact-address table: retains
+// canonical snapshot plus the last incompatible padded variant at that address.
 struct Front {
     const uint8_t* p = nullptr;
     uint64_t generation = 0;
     Entry entry;
     Entry alternate;
 };
-Front g_front[1024];
+constexpr size_t kFrontSlots = 4096;
+constexpr size_t kFrontMask = kFrontSlots - 1;
+Front g_front[kFrontSlots];
 uint64_t g_generation = 1;
-Front& front_of(const uint8_t* p) { return g_front[(uintptr_t(p) >> 4 ^ uintptr_t(p) >> 14) & 1023]; }
-bool upload_position_hint_on(){
-    static const bool on=[](){const char* e=std::getenv("NX_UPLOAD_POSITION_HINT");return e&&e[0]=='1';}();
-    return on;
-}
-uint64_t g_position_hits=0;
-// Keep optional positions separate so the hot front entries retain their
-// original size/layout. Full key/generation checks precede any iterator use;
-// erasure invalidates a matching position before returning its node to the pool.
-struct FrontPosition {decltype(g_copies)::iterator at{};const uint8_t* p=nullptr;uint64_t generation=0;};
-FrontPosition g_front_positions[1024];
-FrontPosition& position_of(const uint8_t* p){return g_front_positions[(uintptr_t(p)>>4^uintptr_t(p)>>14)&1023];}
-void position_store(const uint8_t* p,decltype(g_copies)::iterator at){
-    if(upload_position_hint_on())position_of(p)={at,p,g_generation};
+inline Front& front_of(const uint8_t* p) {
+    return g_front[(uintptr_t(p) >> 4 ^ uintptr_t(p) >> 14) & kFrontMask];
 }
 
-// Bounded exact-address index into the original ordered cache. It owns neither
-// snapshots nor nodes; erase invalidates its pointer before releasing the node.
-// Admit only after an existing ordered-cache lookup, not on first-use copies.
-// Canonical entries only: the original padded-front replacement policy stays.
-struct UploadLookup {const uint8_t* p=nullptr;const Entry* entry=nullptr;uint64_t generation=0;};
-UploadLookup g_upload_lookup[8192];
-uint64_t g_lookup_rescues=0,g_lookup_hinted_inserts=0,g_lookup_reset_fallbacks=0;
-uint64_t g_lookup_requests=0;
-bool upload_lookup_fastpath_on(){
-    static const bool on=[](){const char* e=std::getenv("NX_UPLOAD_LOOKUP_FASTPATH");return e&&e[0]=='1';}();
-    return on;
+// Flat open-addressed exact-address table (O(1) lookup/insert, zero heap nodes).
+constexpr uint32_t kExactSlots = 32768;
+constexpr uint32_t kExactMask = kExactSlots - 1;
+constexpr uint32_t kExactMaxUsed = (kExactSlots * 3) / 4;  // 24576
+
+struct ExactSlot {
+    const uint8_t* p = nullptr;
+    uint64_t generation = 0;
+    Entry entry;
+    bool alive = false;
+};
+
+ExactSlot g_exact[kExactSlots];
+uint32_t g_exact_used = 0;
+uint32_t g_live_count = 0;
+
+inline uint32_t exact_hash(const uint8_t* p) {
+    const uint64_t x = reinterpret_cast<uintptr_t>(p) >> 4;
+    return uint32_t(((x ^ (x >> 17)) * 0x9e3779b97f4a7c15ull) >> (64 - 15));
 }
-bool upload_reuse_disabled(){static const bool off=std::getenv("NX_NO_DEDUP")!=nullptr;return off;}
-size_t upload_lookup_bucket(const uint8_t* p){
-    const uint64_t a=reinterpret_cast<uintptr_t>(p)>>4;
-    return size_t(((a^(a>>17))*0x9e3779b97f4a7c15ull)>>(64-13));
+
+// 4 KiB page-bucket index for O(1) dedup_invalidate_impl().
+constexpr uint32_t kPageBuckets = 16384;
+constexpr uint32_t kPageMask = kPageBuckets - 1;
+
+struct PageHead {
+    uint32_t head = UINT32_MAX;
+    uint64_t generation = 0;
+};
+
+PageHead g_page_heads[kPageBuckets];
+
+struct PageNode {
+    uint32_t slot;
+    uint32_t next;
+};
+
+std::vector<PageNode> g_page_nodes;
+std::vector<uint32_t> g_large_slots;  // entries spanning >= 16 pages (>= 64 KiB)
+
+inline uint32_t page_hash(uintptr_t page) {
+    return uint32_t(((page ^ (page >> 14)) * 0x9e3779b97f4a7c15ull) >> (64 - 14)) & kPageMask;
 }
-const Entry* upload_lookup_find(const uint8_t* p){
-    const size_t first=upload_lookup_bucket(p);
-    for(size_t n=0;n<8;++n){const auto& slot=g_upload_lookup[(first+n)&8191];
-        if(slot.generation!=g_generation)return nullptr;
-        if(slot.entry&&slot.p==p)return slot.entry;
+
+inline void link_slot_pages(uint32_t slot, const uint8_t* p, uint64_t size) {
+    if (!size) return;
+    const uintptr_t begin = reinterpret_cast<uintptr_t>(p);
+    if (size - 1 > UINTPTR_MAX - begin) {
+        g_large_slots.push_back(slot);
+        return;
     }
-    return nullptr; // missing/crowded keys retain the ordered-cache path
-}
-void upload_lookup_store(const uint8_t* p,const Entry* entry){
-    const size_t first=upload_lookup_bucket(p);
-    for(size_t n=0;n<8;++n){auto& slot=g_upload_lookup[(first+n)&8191];
-        if(slot.generation!=g_generation||!slot.entry||slot.p==p){slot={p,entry,g_generation};return;}
+    const uintptr_t first_page = begin >> 12;
+    const uintptr_t last_page = (begin + size - 1) >> 12;
+    if (last_page - first_page < 16) {
+        if (g_page_nodes.capacity() < 65536) g_page_nodes.reserve(65536);
+        for (uintptr_t pg = first_page;; ++pg) {
+            PageHead& h = g_page_heads[page_hash(pg)];
+            const uint32_t next = (h.generation == g_generation) ? h.head : UINT32_MAX;
+            h.head = uint32_t(g_page_nodes.size());
+            h.generation = g_generation;
+            g_page_nodes.push_back({slot, next});
+            if (pg == last_page) break;
+        }
+    } else {
+        g_large_slots.push_back(slot);
     }
 }
-void upload_lookup_forget(const uint8_t* p){
-    const size_t first=upload_lookup_bucket(p);
-    for(size_t n=0;n<8;++n){auto& slot=g_upload_lookup[(first+n)&8191];
-        // Preserve the occupied generation as a tombstone: later colliding
-        // keys must remain reachable after this node has been erased.
-        if(slot.generation==g_generation&&slot.p==p)slot.entry=nullptr;
+
+inline uint32_t exact_find_live(const uint8_t* p) {
+    const uint32_t h = exact_hash(p);
+    for (uint32_t n = 0; n < kExactSlots; ++n) {
+        const uint32_t idx = (h + n) & kExactMask;
+        const ExactSlot& s = g_exact[idx];
+        if (s.generation != g_generation) return UINT32_MAX;
+        if (s.alive && s.p == p) return idx;
+    }
+    return UINT32_MAX;
+}
+
+FastUploadRangeFilter g_range_filter;
+uint64_t g_saved = 0, g_copied = 0;
+uint64_t g_invalidate_calls = 0, g_invalidate_visits = 0;
+uint64_t g_invalidation_bounds_tightened = 0;
+uint64_t g_cpu_revalidation_checks = 0, g_cpu_revalidation_retained = 0, g_cpu_revalidation_bytes = 0;
+// Diagnostic only. A later write may erase a retained snapshot before use.
+// Track one pending 64 KiB source, counting only its first full canonical hit.
+// Interleaved sources can undercount. Never use this to decide cache validity.
+const uint8_t* g_pending_uniform_block = nullptr;
+uint64_t g_revalidated_block_hits = 0;
+inline void note_canonical_hit(const uint8_t* p, uint64_t size) {
+    if (size == 65536 && p == g_pending_uniform_block) {
+        ++g_revalidated_block_hits;
+        g_pending_uniform_block = nullptr;
     }
 }
+uint64_t g_invalidate_rejected = 0, g_subrange_hits = 0;
+uint64_t g_alternate_hits = 0, g_canonical_preserved = 0;
+// Read-only empty bindings may share an immutable zero upload during a submit.
+// This borrows ring storage, just like ordinary copied data; every ring reset
+// invalidates it through dedup_reset. Writable bindings still allocate privately.
+Upload g_zero_upload{};
+uint64_t g_zero_capacity = 0;
+uint64_t g_zero_requests = 0, g_zero_reuses = 0, g_zero_fill_bytes = 0, g_zero_saved_bytes = 0;
+uint64_t g_position_hits = 0;
+uint64_t g_lookup_rescues = 0, g_lookup_hinted_inserts = 0, g_lookup_reset_fallbacks = 0;
+uint64_t g_lookup_requests = 0;
+
+void flush_lookup_tables() {
+    if (++g_generation == 0) {
+        std::memset(g_exact, 0, sizeof(g_exact));
+        std::memset(g_page_heads, 0, sizeof(g_page_heads));
+        std::memset(g_front, 0, sizeof(g_front));
+        g_generation = 1;
+    }
+    g_exact_used = 0;
+    g_live_count = 0;
+    g_page_nodes.clear();
+    g_large_slots.clear();
+    g_range_filter.reset();
+    g_pending_uniform_block = nullptr;
+}
+
+bool upload_reuse_disabled() { static const bool off = std::getenv("NX_NO_DEDUP") != nullptr; return off; }
 
 }  // namespace
 
-template<bool fast>
-[[gnu::always_inline]] inline Upload dedup_upload_impl(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t align) {
+inline Upload dedup_upload_impl(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t align) {
     CpuReplayScope detail_scope(CpuReplayStage::UploadReuse);
-    const bool off = !fast&&upload_reuse_disabled(); // disabled reuse keeps the original fresh-copy path
+    const bool off = upload_reuse_disabled();
     if (!p || !size) {
         ++g_zero_requests;
         if (!off && padded && padded <= g_zero_capacity && align && g_zero_upload.offset % align == 0) {
-            ++g_zero_reuses;g_zero_saved_bytes+=padded;
+            ++g_zero_reuses; g_zero_saved_bytes += padded;
             return g_zero_upload;
         }
         Upload u = upload_alloc(padded, align);
-        nx::nvn::prepare_dedup_upload_bytes(u.ptr,nullptr,0,padded);
-        g_zero_fill_bytes+=padded;
+        nx::nvn::prepare_dedup_upload_bytes(u.ptr, nullptr, 0, padded);
+        g_zero_fill_bytes += padded;
         // upload_alloc may have called dedup_reset while rotating the ring.
         // Publish only after allocation and initialization have completed.
-        if (!off && padded) {g_zero_upload=u;g_zero_capacity=padded;}
+        if (!off && padded) { g_zero_upload = u; g_zero_capacity = padded; }
         return u;
     }
     Front& f = front_of(p);
-    const Entry* e = nullptr;
     auto compatible = [&](const Entry& candidate) {
         return candidate.size >= size && candidate.padded >= padded &&
             (padded == size || candidate.size == size) && candidate.upload.offset % align == 0;
     };
-    auto lower=g_copies.end();bool searched=false;
-    const bool indexed=fast;
-    if(indexed&&(f.generation!=g_generation||f.p!=p)){
-        if(const Entry* cached=upload_lookup_find(p)){
-            f={p,g_generation,*cached,{}};++g_lookup_rescues;
-        }
-    }
+    const Entry* e = nullptr;
     if (!off && f.generation == g_generation && f.p == p) {
-        if (compatible(f.entry)) {note_canonical_hit(p,size);g_saved+=padded;return f.entry.upload;}
-        if (compatible(f.alternate)) {g_saved+=padded;++g_alternate_hits;return f.alternate.upload;}
+        if (compatible(f.entry)) { note_canonical_hit(p, size); g_saved += padded; return f.entry.upload; }
+        if (compatible(f.alternate)) { g_saved += padded; ++g_alternate_hits; return f.alternate.upload; }
         e = &f.entry;  // canonical source span; both cached variants were incompatible
-        if(indexed&&upload_position_hint_on()){
-            // Erasure invalidates this front's generation before freeing its
-            // node. Other map insertions/erasures cannot move a retained node.
-            const auto& position=position_of(p);
-            if(position.generation==g_generation&&position.p==p){lower=position.at;searched=true;++g_position_hits;}
-        }
-    } else if(!off){
-        lower=g_copies.lower_bound(p);searched=true;
-        if(lower!=g_copies.end()&&lower->first==p){
-            f={p,g_generation,lower->second,{}};
-            position_store(p,lower);
-            if(indexed)upload_lookup_store(p,&lower->second);
+    } else if (!off) {
+        const uint32_t slot = exact_find_live(p);
+        if (slot != UINT32_MAX) {
+            const Entry& cached = g_exact[slot].entry;
+            f = {p, g_generation, cached, {}};
             e = &f.entry;
+            ++g_lookup_rescues;
         }
     }
     // PATCH-UPLOAD-PREFIX-REUSE: a smaller draw can read an existing copied prefix.
     // Preserve zero padding: a larger source payload cannot stand in for bytes
     // that this request requires to be zero. No new assumptions about guest writes.
     if (e && compatible(*e)) {
-        note_canonical_hit(p,size);
+        note_canonical_hit(p, size);
         g_saved += padded;
         return e->upload;
     }
-    if(!off){
-        // Exact-address requests are handled above. The immediately preceding
-        // snapshot may also contain this entire request. Never substitute
-        // source data for required zeros or return an unaligned buffer offset.
-        if(!searched){lower=g_copies.lower_bound(p);searched=true;}
-        auto before=lower;
-        if(before!=g_copies.begin()){
-            --before;
-            const uintptr_t base=reinterpret_cast<uintptr_t>(before->first),address=reinterpret_cast<uintptr_t>(p);
-            const auto& containing=before->second;
-            const uint64_t offset=address-base;
-            if(offset && offset<=containing.size && size<=containing.size-offset &&
-               offset<=containing.padded && padded<=containing.padded-offset &&
-               (padded==size || size==containing.size-offset) &&
-               offset<=UINT64_MAX-containing.upload.offset && (containing.upload.offset+offset)%align==0){
-                ++g_subrange_hits;g_saved+=padded;
-                // Do not add alias cache entries: retaining the original source
-                // interval makes its existing exact invalidation sufficient.
-                return {containing.upload.buffer,containing.upload.offset+offset,containing.upload.ptr+offset};
-            }
+    const uint64_t before_allocation = g_generation;
+    const uint64_t before_epoch = nx::nvn::g_descriptor_input_epoch;
+    Upload u{};
+    const bool from_static_cache = (size >= 256) && nx::nvn::static_upload_cache_lookup_or_promote(
+        p, size, padded, align, written_overlaps(p, size), u);
+    if (!from_static_cache) {
+        u = upload_alloc(padded, align);
+        if (nx::nvn::batch_upload_copy_enabled() &&
+            padded <= 65536 && nx::nvn::parallel_upload_range_safe(u.ptr, p, size, padded))
+            nx::nvn::batch_upload_enqueue(u.ptr, p, size, padded);
+        else
+            nx::nvn::prepare_dedup_upload_bytes(u.ptr, p, size, padded);
+    }
+    const Entry fresh{size, padded, u};
+    if (before_allocation != g_generation || before_epoch != nx::nvn::g_descriptor_input_epoch)
+        ++g_lookup_reset_fallbacks;
+
+    // Allocation can reset the ring/cache via dedup_reset(); always probe after upload_alloc returns.
+    uint32_t slot = UINT32_MAX;
+    uint32_t first_tombstone = UINT32_MAX;
+    const uint32_t h = exact_hash(p);
+    for (uint32_t n = 0; n < kExactSlots; ++n) {
+        const uint32_t idx = (h + n) & kExactMask;
+        ExactSlot& s = g_exact[idx];
+        if (s.generation != g_generation) {
+            slot = (first_tombstone != UINT32_MAX) ? first_tombstone : idx;
+            break;
+        }
+        if (s.alive) {
+            if (s.p == p) { slot = idx; break; }
+        } else if (first_tombstone == UINT32_MAX) {
+            first_tombstone = idx;
         }
     }
-    const uint64_t before_allocation=g_generation;
-    const uint64_t before_epoch=nx::nvn::g_descriptor_input_epoch;
-    Upload u = upload_alloc(padded, align);
-    nx::nvn::prepare_dedup_upload_bytes(u.ptr,p,size,padded);
-    const Entry fresh{size,padded,u};
-    // Allocation can reset the ring/cache: establish canonical ownership only
-    // after upload_alloc returns, guarded by the index generation below.
-    // Allocation can reset the ring or retire a write-back that invalidates
-    // cached ranges. Require both generation and descriptor epoch to match;
-    // never inspect the old iterator after either kind of mutation.
-    decltype(g_copies)::iterator at;
-    bool inserted;
-    if(indexed&&searched&&before_allocation==g_generation&&before_epoch==nx::nvn::g_descriptor_input_epoch){
-        inserted=lower==g_copies.end()||lower->first!=p;
-        at=inserted?g_copies.emplace_hint(lower,p,fresh):lower;
-        ++g_lookup_hinted_inserts;
-    }else{
-        auto result=g_copies.try_emplace(p,fresh);at=result.first;inserted=result.second;
-        if(fast&&(before_allocation!=g_generation||before_epoch!=nx::nvn::g_descriptor_input_epoch))++g_lookup_reset_fallbacks;
+    if (slot == UINT32_MAX) slot = first_tombstone;
+
+    bool inserted = false;
+    if (slot == UINT32_MAX || !(g_exact[slot].generation == g_generation && g_exact[slot].alive && g_exact[slot].p == p)) {
+        if (slot == UINT32_MAX || (g_exact[slot].generation != g_generation && g_exact_used >= kExactMaxUsed)) {
+            // Flush ONLY the lookup tables; do NOT reset the Vulkan upload ring or break prior Upload slices.
+            flush_lookup_tables();
+            slot = h;
+        }
+        inserted = true;
     }
+
     Entry alternate{};
-    if (!inserted) {
-        const auto& previous=at->second;
+    ExactSlot& dst = g_exact[slot];
+    if (inserted) {
+        if (dst.generation != g_generation) ++g_exact_used;
+        dst.p = p;
+        dst.generation = g_generation;
+        dst.entry = fresh;
+        dst.alive = true;
+        ++g_live_count;
+        link_slot_pages(slot, p, size);
+    } else {
+        const Entry& previous = dst.entry;
         if (previous.size > size || (previous.size == size && previous.padded > padded)) {
-            alternate=fresh;++g_canonical_preserved;
+            alternate = fresh;
+            ++g_canonical_preserved;
         } else {
-            if(p==g_pending_uniform_block)g_pending_uniform_block=nullptr;
-            at->second=fresh;
+            const uint64_t old_size = previous.size;
+            if (p == g_pending_uniform_block) g_pending_uniform_block = nullptr;
+            dst.entry = fresh;
+            if (size > old_size) link_slot_pages(slot, p, size);
         }
     }
-    g_range_filter.add(reinterpret_cast<uintptr_t>(p),size);
-    if(upload_invalidation_bounds_on())g_invalidation_bounds.add(reinterpret_cast<uintptr_t>(p),size);
-    g_largest_copy = std::max(g_largest_copy, size); // PATCH-UPLOAD-INVALIDATION-RANGE
-    f={p,g_generation,at->second,alternate};
-    // First-use/copy-heavy streams do not need positions for every new node.
-    // Learn one only after revisiting its exact address with another variant.
-    if(!inserted)position_store(p,at);
-    g_copied += padded;
+    g_range_filter.add(reinterpret_cast<uintptr_t>(p), size);
+    f = {p, g_generation, dst.entry, alternate};
+    if (from_static_cache) g_saved += padded;
+    else g_copied += padded;
     return u;
 }
 
-Upload dedup_upload(const uint8_t* p,uint64_t size,uint64_t padded,uint64_t align){
-    UploadWorkloadRequest trace_request(p,size,padded,align);
-    if(upload_lookup_fastpath_on()&&!upload_reuse_disabled()){
-        ++g_lookup_requests;
-        // Keep the original specialization for first-use/copy-heavy requests.
-        // Warmed submissions with repeated keys can amortize the exact index.
-        if(g_lookup_requests>=64&&g_copies.size()<g_lookup_requests/2)
-            return dedup_upload_impl<true>(p,size,padded,align);
-    }
-    return dedup_upload_impl<false>(p,size,padded,align);
+Upload dedup_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t align) {
+    UploadWorkloadRequest trace_request(p, size, padded, align);
+    ++g_lookup_requests;
+    return dedup_upload_impl(p, size, padded, align);
 }
 
-void dedup_reset() { g_pending_uniform_block=nullptr;upload_workload_event(2);descriptor_input_barrier();nx::nvn::upload_cache_barrier();g_copies.clear();g_copy_nodes.release();++g_generation;g_largest_copy=0;g_range_filter.reset();if(upload_invalidation_bounds_on())g_invalidation_bounds.reset();g_zero_upload={};g_zero_capacity=0;g_lookup_requests=0; } // PATCH-UPLOAD-INVALIDATION-RANGE
+void dedup_reset() {
+    nx::nvn::batch_upload_flush();
+    g_pending_uniform_block = nullptr;
+    upload_workload_event(2);
+    descriptor_input_barrier();
+    nx::nvn::upload_cache_barrier();
+    ++nx::nvn::g_vb_ib_epoch;
+    std::memset(nx::nvn::g_vb_ib_page_bloom, 0, sizeof(nx::nvn::g_vb_ib_page_bloom));
+    nx::nvn::g_vb_ib_bloom_all = false;
+    flush_lookup_tables();
+    g_zero_upload = {};
+    g_zero_capacity = 0;
+    g_lookup_requests = 0;
+}
 
-void dedup_invalidate_impl(const uint8_t* p, uint64_t size,bool revalidate) {
-    upload_workload_event(3,p,size);
-    descriptor_input_barrier(); // conservative even for disjoint/empty invalidations
-    nx::nvn::upload_cache_barrier(); // source writes also invalidate borrowed uniform slices
-    // PATCH-UPLOAD-INVALIDATION-RANGE: an entry starting more than the largest
-    // cached copy before p cannot overlap. The bound only grows during a submit.
-    if(!p || !size || g_copies.empty())return;
+uint64_t dedup_generation() { return g_generation; }
+
+void dedup_invalidate_impl(const uint8_t* p, uint64_t size, bool revalidate) {
+    nx::nvn::batch_upload_flush();
+    upload_workload_event(3, p, size);
+    descriptor_input_barrier();  // conservative even for disjoint/empty invalidations
+    if (p && size) nx::nvn::ww_mark_dirty(p, size);
+    if (!p || !size || g_live_count == 0) return;
     ++g_invalidate_calls;
-    const uintptr_t begin=reinterpret_cast<uintptr_t>(p);
-    if(!g_range_filter.may_overlap(begin,size)){++g_invalidate_rejected;return;}
-    uintptr_t first=begin>g_largest_copy ? begin-g_largest_copy : 0;
-    if(upload_invalidation_bounds_on()){
-        const auto tighter=g_invalidation_bounds.first_possible(begin,size,first);
-        if(tighter>first){first=tighter;++g_invalidation_bounds_tightened;}
-    }
-    const bool overflow=size>UINTPTR_MAX-begin;
-    size_t compare_budget=nx::nvn::kCpuUploadRevalidationBudget;
-    auto last=overflow ? g_copies.end() : g_copies.lower_bound(reinterpret_cast<const uint8_t*>(begin+size));
-    auto it=g_copies.lower_bound(reinterpret_cast<const uint8_t*>(first));
-    while(it!=last) {
+    const uintptr_t begin = reinterpret_cast<uintptr_t>(p);
+    if (!g_range_filter.may_overlap(begin, size)) { ++g_invalidate_rejected; return; }
+    const bool overflow = size - 1 > UINTPTR_MAX - begin;
+    size_t compare_budget = nx::nvn::kCpuUploadRevalidationBudget;
+    bool any_erased = false;
+
+    auto check_slot = [&](uint32_t slot) {
+        ExactSlot& s = g_exact[slot];
+        if (s.generation != g_generation || !s.alive) return;
         ++g_invalidate_visits;
-        const uintptr_t address=reinterpret_cast<uintptr_t>(it->first);
-        if(address<begin && it->second.size<=begin-address) {++it;continue;}
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(s.p);
+        // Overflow-safe exact overlap test for [addr, addr + s.entry.size) and [begin, begin + size).
+        if ((addr >= begin && size <= addr - begin) ||
+            (begin >= addr && s.entry.size <= begin - addr)) {
+            return;
+        }
         // For a completed CPU write only, a byte-identical affected span leaves
         // this immutable snapshot valid. Ordinary/GPU invalidations never enter
         // this path. Compare only payload bytes, with a bounded per-call budget;
-        // larger/unknown cases retain the original erase. Epochs advanced above.
-        if(revalidate&&!overflow&&it->second.upload.ptr){
-            const uintptr_t lo=std::max(begin,address);
-            const uint64_t offset=lo-address,source_offset=lo-begin;
-            if(offset<it->second.size&&source_offset<size){
-                const uint64_t bytes=std::min(it->second.size-offset,size-source_offset);
-                if(bytes<=compare_budget){
-                    compare_budget-=size_t(bytes);++g_cpu_revalidation_checks;g_cpu_revalidation_bytes+=bytes;
-                    if(!std::memcmp(it->second.upload.ptr+offset,p+source_offset,size_t(bytes))){
-                        if(it->second.size==65536)g_pending_uniform_block=it->first;
-                        ++g_cpu_revalidation_retained;++it;continue;
+        // larger/unknown cases retain the original erase.
+        if (revalidate && !overflow && s.entry.upload.ptr && !nx::nvn::upload_ring_is_uncached_wc()) {
+            const uintptr_t lo = std::max(begin, addr);
+            const uint64_t offset = lo - addr, source_offset = lo - begin;
+            if (offset < s.entry.size && source_offset < size) {
+                const uint64_t bytes = std::min(s.entry.size - offset, size - source_offset);
+                if (bytes <= compare_budget) {
+                    compare_budget -= size_t(bytes);
+                    ++g_cpu_revalidation_checks;
+                    g_cpu_revalidation_bytes += bytes;
+                    if (!std::memcmp(s.entry.upload.ptr + offset, p + source_offset, size_t(bytes))) {
+                        if (s.entry.size == 65536) g_pending_uniform_block = s.p;
+                        ++g_cpu_revalidation_retained;
+                        return;
                     }
                 }
             }
         }
-        if(it->first==g_pending_uniform_block)g_pending_uniform_block=nullptr;
-        Front& f=front_of(it->first);
-        if(f.p==it->first)f.generation=0;
-        if(upload_position_hint_on()){auto& position=position_of(it->first);if(position.p==it->first)position.generation=0;}
-        if(upload_lookup_fastpath_on())upload_lookup_forget(it->first);
-        it=g_copies.erase(it);
+        if (s.p == g_pending_uniform_block) g_pending_uniform_block = nullptr;
+        Front& f = front_of(s.p);
+        if (f.generation == g_generation && f.p == s.p) f.generation = 0;
+        s.alive = false;
+        --g_live_count;
+        any_erased = true;
+    };
+
+    if (!overflow) {
+        const uintptr_t first_page = begin >> 12;
+        const uintptr_t last_page = (begin + size - 1) >> 12;
+        if (last_page - first_page < 256) {
+            for (uintptr_t pg = first_page;; ++pg) {
+                const PageHead& h = g_page_heads[page_hash(pg)];
+                if (h.generation == g_generation) {
+                    for (uint32_t node_idx = h.head; node_idx != UINT32_MAX;) {
+                        const PageNode& node = g_page_nodes[node_idx];
+                        check_slot(node.slot);
+                        node_idx = node.next;
+                    }
+                }
+                if (pg == last_page) break;
+            }
+            for (uint32_t slot : g_large_slots) check_slot(slot);
+        } else {
+            for (uint32_t i = 0; i < kExactSlots; ++i) check_slot(i);
+        }
+    } else {
+        for (uint32_t i = 0; i < kExactSlots; ++i) check_slot(i);
+    }
+
+    if (any_erased) {
+        nx::nvn::upload_cache_barrier();
+        if (nx::nvn::vb_ib_pages_may_overlap(begin, size)) ++nx::nvn::g_vb_ib_epoch;
     }
 }
 
-void dedup_invalidate(const uint8_t* p,uint64_t size){dedup_invalidate_impl(p,size,false);}
+void dedup_invalidate(const uint8_t* p, uint64_t size) { dedup_invalidate_impl(p, size, false); }
 // Caller must prove that this completed CPU write is disjoint from GPU-written
 // ranges. Unknown writes and all GPU writers use dedup_invalidate instead.
-void dedup_cpu_invalidate(const uint8_t* p,uint64_t size){
-    dedup_invalidate_impl(p,size,nx::nvn::cpu_upload_revalidation_on());
+void dedup_cpu_invalidate(const uint8_t* p, uint64_t size) {
+    dedup_invalidate_impl(p, size, nx::nvn::cpu_upload_revalidation_on());
 }
 
 // c[0], the NVN driver's constants, as far as shaders read them (docs/nvn/TRANSLATOR.md): buffer descriptors
@@ -352,48 +516,45 @@ std::array<uint8_t, 0x1000> driver_constants(ShaderStage stage, int st) {
     return c0;
 }
 
-void upload_lookup_log(){
-    if(nx::nvn::cpu_upload_revalidation_on())log("nvn: CPU upload revalidation: %llu checked spans, %llu byte-identical snapshots retained, %.2f MiB compared, %llu subsequent full 64 KiB hits (single-source tracker); 4 KiB per-write budget; epochs and GPU-written exclusions retained",
-        (unsigned long long)g_cpu_revalidation_checks,(unsigned long long)g_cpu_revalidation_retained,double(g_cpu_revalidation_bytes)/(1<<20),(unsigned long long)g_revalidated_block_hits);
-    if(upload_invalidation_bounds_on())log("nvn: upload invalidation bounds: %llu tighter source-start scans; %zu bytes fixed; original epochs, exact erasure and unknown-range fallback retained",
-        (unsigned long long)g_invalidation_bounds_tightened,sizeof g_invalidation_bounds);
-    if(stream_upload_copy_on())log("nvn: streaming upload copy: %llu payload copies, %.2f MiB payload, %zu KiB threshold; exact prefix/tail, padding unchanged, full CPU fence before return",
-        (unsigned long long)g_stream_upload_counters.calls,double(g_stream_upload_counters.payload)/(1<<20),stream_upload_minimum()/1024);
-    if(upload_position_hint_on())log("nvn: upload position hint: %llu repeated exact-address tree searches avoided; %zu bytes extra fixed metadata; original copies/offsets, predecessor checks and invalidation retained",
-        (unsigned long long)g_position_hits,sizeof g_front_positions);
-    g_position_hits=0;
-    if(upload_lookup_fastpath_on())
-        log("nvn: upload lookup fast path: %llu canonical collision hits, %llu reused insertion searches, %llu ring/invalidation fallbacks; %zu bytes fixed; copy/padding/invalidation unchanged",
-            (unsigned long long)g_lookup_rescues,(unsigned long long)g_lookup_hinted_inserts,
-            (unsigned long long)g_lookup_reset_fallbacks,sizeof g_upload_lookup);
-    g_lookup_rescues=g_lookup_hinted_inserts=g_lookup_reset_fallbacks=0;
+void upload_lookup_log() {
+    if (nx::nvn::cpu_upload_revalidation_on())
+        log("nvn: CPU upload revalidation: %llu checked spans, %llu byte-identical snapshots retained, %.2f MiB compared, %llu subsequent full 64 KiB hits (single-source tracker); 4 KiB per-write budget; epochs and GPU-written exclusions retained",
+            (unsigned long long)g_cpu_revalidation_checks, (unsigned long long)g_cpu_revalidation_retained,
+            double(g_cpu_revalidation_bytes) / (1 << 20), (unsigned long long)g_revalidated_block_hits);
+    if (std::getenv("NX_RENDER_STATS"))
+        log("nvn: upload flat exact table: %llu exact table hits, %llu reset fallbacks, %zu KiB exact + %zu KiB page heads; %u slots used, %u live",
+            (unsigned long long)g_lookup_rescues, (unsigned long long)g_lookup_reset_fallbacks,
+            sizeof(g_exact) / 1024, sizeof(g_page_heads) / 1024, g_exact_used, g_live_count);
+    g_lookup_rescues = g_lookup_hinted_inserts = g_lookup_reset_fallbacks = 0;
 }
 
 #ifdef NX_PIPELINE_PREPARATION_FIXTURE
-uint64_t upload_position_fixture_hits(){return g_position_hits;}
-uint64_t upload_invalidation_bounds_fixture_hits(){return g_invalidation_bounds_tightened;}
+uint64_t upload_position_fixture_hits() { return g_position_hits; }
+uint64_t upload_invalidation_bounds_fixture_hits() { return g_invalidation_bounds_tightened; }
 #endif
 
 void dedup_log() {
     upload_lookup_log();
     if (g_copied + g_saved)
         log("nvn: uploads copied %.1f MB, reused %.1f MB", double(g_copied) / 1e6, double(g_saved) / 1e6);
-    if(g_invalidate_calls && std::getenv("NX_RENDER_STATS"))
-        log("nvn: upload invalidation: %llu updates, %llu cached ranges examined", (unsigned long long)g_invalidate_calls, (unsigned long long)g_invalidate_visits);
-    if(std::getenv("NX_RENDER_STATS"))log("nvn: upload range reuse: %llu contained requests, %llu disjoint invalidations skipped; filter %zu KiB fixed",
-        (unsigned long long)g_subrange_hits,(unsigned long long)g_invalidate_rejected,sizeof g_range_filter/1024);
-    g_subrange_hits=g_invalidate_rejected=0;
-    g_invalidate_calls=g_invalidate_visits=0; // PATCH-UPLOAD-INVALIDATION-RANGE
+    if (g_invalidate_calls && std::getenv("NX_RENDER_STATS"))
+        log("nvn: upload invalidation: %llu updates, %llu cached ranges examined",
+            (unsigned long long)g_invalidate_calls, (unsigned long long)g_invalidate_visits);
+    if (std::getenv("NX_RENDER_STATS"))
+        log("nvn: upload range reuse: %llu contained requests, %llu disjoint invalidations skipped; filter %zu KiB fixed",
+            (unsigned long long)g_subrange_hits, (unsigned long long)g_invalidate_rejected, sizeof g_range_filter / 1024);
+    g_subrange_hits = g_invalidate_rejected = 0;
+    g_invalidate_calls = g_invalidate_visits = 0;
     if (g_zero_requests && std::getenv("NX_RENDER_STATS"))
         log("nvn: read-only zero uploads: %llu requests, %llu shared, %.2f MiB filled, %.2f MiB avoided",
-            (unsigned long long)g_zero_requests,(unsigned long long)g_zero_reuses,
-            double(g_zero_fill_bytes)/(1<<20),double(g_zero_saved_bytes)/(1<<20));
-    g_zero_requests=g_zero_reuses=g_zero_fill_bytes=g_zero_saved_bytes=0;
+            (unsigned long long)g_zero_requests, (unsigned long long)g_zero_reuses,
+            double(g_zero_fill_bytes) / (1 << 20), double(g_zero_saved_bytes) / (1 << 20));
+    g_zero_requests = g_zero_reuses = g_zero_fill_bytes = g_zero_saved_bytes = 0;
     if (std::getenv("NX_RENDER_STATS"))
         log("nvn: upload snapshot variants: %llu padded-front hits, %llu larger payloads preserved; extra fixed metadata %zu KiB",
-            (unsigned long long)g_alternate_hits,(unsigned long long)g_canonical_preserved,
-            sizeof(Entry)*1024/1024);
-    g_alternate_hits=g_canonical_preserved=0;
+            (unsigned long long)g_alternate_hits, (unsigned long long)g_canonical_preserved,
+            sizeof(Entry) * kFrontSlots / 1024);
+    g_alternate_hits = g_canonical_preserved = 0;
     g_copied = g_saved = 0;
 }
 

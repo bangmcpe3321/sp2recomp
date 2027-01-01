@@ -45,6 +45,8 @@
 #include "platform.h"
 #include "resource_stall_profile.h"
 #include "retired_staging_pool.h"
+#include "nvn_parallel_replay.h"
+#include "win_perf_tuning.h"
 
 namespace nx::nvn {
 
@@ -57,6 +59,7 @@ bool counter_queries_pending(VkCommandBuffer cb);
 
 VkQueue vk_queue();                // nvn_vk.cpp
 std::recursive_mutex& gpu_lock();  // nvn_vk.cpp
+std::mutex& vk_queue_mutex();      // nvn_vk.cpp (acyclic leaf lock: NEVER acquire gpu_lock() while holding this!)
 
 namespace {
 
@@ -77,9 +80,17 @@ struct Slot {
     VkSemaphore acquired = VK_NULL_HANDLE;          // a present's swapchain image
     VkDescriptorPool descriptors = VK_NULL_HANDLE;  // made on first use (presents need none)
     bool descriptors_used = false;
+    struct DescSlab {
+        VkDescriptorSetLayout layout = VK_NULL_HANDLE;
+        VkDescriptorSet sets[16] = {};
+        uint8_t avail = 0;
+    };
+    DescSlab desc_slabs[16]{};
+    uint8_t desc_slab_next = 0;
     std::atomic<bool> reset_done{true};  // the janitor reset its pools (nvn_janitor.cpp); frame_begin waits for it
     uint64_t serial = 0;    // in flight until retired; 0: free
     uint64_t ring_end = 0;  // the ring position after this submit's data
+    uint64_t wb_ring_end = 0;  // cached write-back ring position after this submit's data
     std::vector<WriteBack> write_backs;
     bool replay = false;  // a submit's replay (not a present)
     uint64_t binds_at_split = 0;  // replay::written_bind_count() at the split
@@ -117,6 +128,68 @@ VkBuffer g_ring = VK_NULL_HANDLE;
 uint8_t* g_ring_ptr = nullptr;
 uint64_t g_ring_size = 0, g_head = 0, g_tail = 0, g_begin = 0;
 
+// Dedicated HOST_CACHED ring for GPU->CPU compute write-back buffers when g_ring lives
+// in uncached write-combined ReBAR VRAM (avoids PCIe WC read stalls in apply_write_back).
+VkBuffer g_wb_ring = VK_NULL_HANDLE;
+VkDeviceMemory g_wb_ring_mem = VK_NULL_HANDLE;
+uint8_t* g_wb_ring_ptr = nullptr;
+uint64_t g_wb_ring_size = 0, g_wb_head = 0, g_wb_tail = 0;
+bool g_wb_ring_tried = false;
+
+bool ensure_wb_ring() {
+    if (g_wb_ring_ptr) return true;
+    if (g_wb_ring_tried) return false;
+    g_wb_ring_tried = true;
+    VkDevice d = vk_device();
+    constexpr uint64_t kWbRingSize = 64ULL << 20;
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.size = kWbRingSize;
+    bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+               VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+               VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+               VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VkBuffer buf = VK_NULL_HANDLE;
+    if (p_vkCreateBuffer(d, &bi, nullptr, &buf) != VK_SUCCESS) return false;
+    VkMemoryRequirements req{};
+    p_vkGetBufferMemoryRequirements(d, buf, &req);
+    constexpr VkMemoryPropertyFlags kWant =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+        VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    VkPhysicalDeviceMemoryProperties mp{};
+    p_vkGetPhysicalDeviceMemoryProperties(vk_physical(), &mp);
+    uint32_t mtype = UINT32_MAX;
+    for (uint32_t k = 0; k < mp.memoryTypeCount; ++k) {
+        if (!((req.memoryTypeBits >> k) & 1u)) continue;
+        if ((mp.memoryTypes[k].propertyFlags & kWant) == kWant) {
+            mtype = k;
+            if (!(mp.memoryTypes[k].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) break;
+        }
+    }
+    if (mtype == UINT32_MAX) {
+        p_vkDestroyBuffer(d, buf, nullptr);
+        return false;
+    }
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = mtype;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    void* p = nullptr;
+    if (p_vkAllocateMemory(d, &ai, nullptr, &mem) != VK_SUCCESS ||
+        p_vkBindBufferMemory(d, buf, mem, 0) != VK_SUCCESS ||
+        p_vkMapMemory(d, mem, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS) {
+        p_vkDestroyBuffer(d, buf, nullptr);
+        if (mem) p_vkFreeMemory(d, mem, nullptr);
+        return false;
+    }
+    g_wb_ring = buf;
+    g_wb_ring_mem = mem;
+    g_wb_ring_ptr = static_cast<uint8_t*>(p);
+    g_wb_ring_size = kWbRingSize;
+    log("nvn/vk: cached write-back ring %llu MiB ready (mem_type %u, HOST_CACHED)",
+        (unsigned long long)(kWbRingSize >> 20), mtype);
+    return true;
+}
+
 // Images of destroyed textures, with the serial of the last submit that may still use them. One GpuImage can be held
 // by several textures (image_of shares one image between NVNtextures over the same storage), so it can sit in the
 // graveyard more than once. Freeing must therefore compare the use count with the number of graveyard entries that
@@ -125,6 +198,7 @@ uint64_t g_ring_size = 0, g_head = 0, g_tail = 0, g_begin = 0;
 std::mutex g_grave_lock;
 std::vector<std::pair<uint64_t, std::shared_ptr<GpuImage>>> g_grave;
 std::vector<RetiredStagingBuffer> g_staging; // pending buffers, never reused before completion
+std::vector<RetiredStagingBuffer> g_readback; // dedicated cached readback staging (never from ReBAR WC ring)
 RetiredStagingPool g_staging_pool;
 bool staging_reuse_on(){static const bool on=[](){const char* e=std::getenv("NX_STAGING_REUSE");return e&&e[0]=='1';}();return on;}
 void destroy_staging(RetiredStagingBuffer r){
@@ -177,7 +251,7 @@ void wait_fences(const VkFence* fences, uint32_t n) {
     VkResult r = p_vkWaitForFences(vk_device(), n, fences, VK_TRUE, fence_timeout_ns());
     if (r == VK_TIMEOUT) gpu_hung("a submit did not finish in 2 s");
     if (r == VK_ERROR_DEVICE_LOST) gpu_hung("vkWaitForFences");
-    if (r != VK_SUCCESS) log("nvn/vk: vkWaitForFences failed (%d)", int(r));
+    if (r != VK_SUCCESS) gpu_hung("vkWaitForFences failed; resources cannot retire");
     g_times.fence_ns += plat::monotonic_ns() - t0;
 }
 
@@ -228,6 +302,7 @@ bool retire_oldest() {
         s->descriptors_used = false;
     }
     g_tail = std::max(g_tail, s->ring_end);
+    g_wb_tail = std::max(g_wb_tail, s->wb_ring_end);
     g_completed = s->serial;
     s->serial = 0;
     // Pipelined: gpu_submit and gpu_present free the images, where the synchronous path does (the reuse clock ticks
@@ -269,6 +344,7 @@ bool begin_part(VkCommandBuffer cb) {
 // Ends `cb` and queues it (Metal encoding happens inside vkQueueSubmit: MoltenVK's synchronous submits). False:
 // nothing was queued, `fence` will not signal.
 bool submit_part(VkCommandBuffer cb, VkFence fence, VkSemaphore wait, VkSemaphore signal) {
+    batch_upload_flush();
     uint64_t t0 = plat::monotonic_ns();
     // The host reads compute results after the fence.
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -276,7 +352,7 @@ bool submit_part(VkCommandBuffer cb, VkFence fence, VkSemaphore wait, VkSemaphor
     mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
     p_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0,
                            nullptr);
-    p_vkEndCommandBuffer(cb);
+    if (p_vkEndCommandBuffer(cb) != VK_SUCCESS) return false;
     VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
@@ -290,8 +366,12 @@ bool submit_part(VkCommandBuffer cb, VkFence fence, VkSemaphore wait, VkSemaphor
         si.signalSemaphoreCount = 1;
         si.pSignalSemaphores = &signal;
     }
-    p_vkResetFences(vk_device(), 1, &fence);
-    VkResult r = p_vkQueueSubmit(vk_queue(), 1, &si, fence);
+    if (p_vkResetFences(vk_device(), 1, &fence) != VK_SUCCESS) return false;
+    VkResult r;
+    {
+        std::lock_guard<std::mutex> ql(vk_queue_mutex());
+        r = p_vkQueueSubmit(vk_queue(), 1, &si, fence);
+    }
     g_times.encode_ns += plat::monotonic_ns() - t0;
     if (r == VK_ERROR_DEVICE_LOST) gpu_hung("vkQueueSubmit");
     if (r != VK_SUCCESS) log("nvn/vk: vkQueueSubmit failed (%d)", int(r));
@@ -331,11 +411,14 @@ VkCommandBuffer next_part(Slot& s) {
     }
     pass_end_only(s.cbs[s.part], 0);
     gpu_busy_part_end(uint32_t(&s - g_slots), s.part, s.cbs[s.part]);
-    if (s.ok && submit_part(s.cbs[s.part], s.fences[s.part], VK_NULL_HANDLE, VK_NULL_HANDLE)) s.queued |= 1u << s.part;
-    s.part++;
-    s.ok = begin_part(s.cbs[s.part]);
-    if (s.ok) gpu_busy_part_begin(uint32_t(&s - g_slots), s.part, s.cbs[s.part]);
-    if (!s.ok) log("nvn/vk: a part of a submit could not begin: it is lost");
+     const bool queued = s.ok && submit_part(s.cbs[s.part], s.fences[s.part], VK_NULL_HANDLE, VK_NULL_HANDLE);
+     if (queued) s.queued |= 1u << s.part;
+     s.part++;
+     if (!begin_part(s.cbs[s.part])) gpu_hung("cannot record into an unbegun submission part");
+     // Keep recording valid commands, but never submit/publish a suffix after a
+     // missing part. frame_submit drains and abandons it before fail-stop.
+     s.ok = queued;
+     gpu_busy_part_begin(uint32_t(&s - g_slots), s.part, s.cbs[s.part]);
     g_chunk_from = UINT64_MAX;
     g_frame_chunk_gate.reset();
     return s.cbs[s.part];
@@ -381,14 +464,100 @@ bool synchronous_chunks() {
 
 FrameTimes& frame_times() { return g_times; }
 uint64_t frame_completed() { return g_completed; }
+static bool g_legacy_recording=false;
+bool frame_slot_active() { return g_current != nullptr; }
+uint32_t frame_slot_index() { return g_current ? uint32_t(g_current - g_slots) : 0u; }
+uint64_t frame_pending_serial() { return g_current||g_legacy_recording?g_submitted+1:0; }
+void frame_legacy_begin() {
+    if(g_current||g_legacy_recording)gpu_hung("overlapping legacy submission serial");
+    g_legacy_recording=true;
+}
+void frame_legacy_retire(bool completed) {
+    if(!g_legacy_recording)gpu_hung("legacy submission serial was not reserved");
+    // Advance only after the actual fence, never for reset unqueued commands.
+    if(completed)g_completed=++g_submitted;
+    g_legacy_recording=false;
+}
+
+static std::atomic<bool> g_upload_ring_uncached_wc{false};
+
+bool upload_ring_is_uncached_wc() {
+    return g_upload_ring_uncached_wc.load(std::memory_order_relaxed);
+}
+
+void set_upload_ring_uncached_wc(bool wc) {
+    g_upload_ring_uncached_wc.store(wc, std::memory_order_relaxed);
+}
+
+bool rebar_upload_ring_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("NX_REBAR_UPLOAD_RING");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    return on;
+}
+
+// Returns a ReBAR memory type index only when its heap is DEVICE_LOCAL and >= 1 GiB
+// (skips the 256 MiB BAR aperture). Prefers HOST_CACHED first, and otherwise falls back
+// to write-only uncached DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT (real ReBAR).
+// Updates upload_ring_is_uncached_wc() so callers avoid CPU reads from WC memory.
+// Set NX_REBAR_UPLOAD_RING=0 to disable. Returns UINT32_MAX when disabled or unavailable.
+uint32_t rebar_memory_type(uint32_t bits, uint64_t* out_heap_bytes) {
+    if (out_heap_bytes) *out_heap_bytes = 0;
+    if (!rebar_upload_ring_enabled()) {
+        set_upload_ring_uncached_wc(false);
+        return UINT32_MAX;
+    }
+    VkPhysicalDeviceMemoryProperties mp{};
+    p_vkGetPhysicalDeviceMemoryProperties(vk_physical(), &mp);
+    constexpr VkMemoryPropertyFlags kBase =
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    constexpr VkMemoryPropertyFlags kCached = kBase | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    constexpr uint64_t kMinRebarHeap = 1024ULL << 20;  // 1 GiB
+
+    auto find_best = [&](VkMemoryPropertyFlags want, uint64_t* best_sz) -> uint32_t {
+        uint32_t best = UINT32_MAX;
+        uint64_t best_size = 0;
+        for (uint32_t k = 0; k < mp.memoryTypeCount; ++k) {
+            if (!((bits >> k) & 1u)) continue;
+            const auto& mt = mp.memoryTypes[k];
+            if ((mt.propertyFlags & want) != want) continue;
+            if (mt.heapIndex >= mp.memoryHeapCount) continue;
+            const auto& heap = mp.memoryHeaps[mt.heapIndex];
+            if (!(heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
+            if (heap.size < kMinRebarHeap) continue;
+            if (best == UINT32_MAX || heap.size > best_size) {
+                best = k;
+                best_size = heap.size;
+            }
+        }
+        if (best_sz) *best_sz = best_size;
+        return best;
+    };
+
+    uint64_t best_size = 0;
+    uint32_t best = find_best(kCached, &best_size);
+    bool uncached_wc = false;
+    if (best == UINT32_MAX) {
+        best = find_best(kBase, &best_size);
+        uncached_wc = (best != UINT32_MAX);
+    }
+    set_upload_ring_uncached_wc(uncached_wc);
+    if (out_heap_bytes) *out_heap_bytes = best_size;
+    return best;
+}
 
 void frame_init(VkCommandPool pool, uint32_t family, VkBuffer ring, uint8_t* ring_ptr, uint64_t ring_size) {
+    nx::perf::init_process_qos(&log);
+    nx::perf::pin_current_thread_pcores("nvn-replay", &log);
     // NX_ASYNC_GPU=1 (or 2): two frames in flight; 3 or 4: that many. A frame is a submit and a present, a slot each.
     // NX_PIPELINED likewise (at most that many submits in flight, whatever the slots).
     uint32_t frames = uint32_t(std::clamp(env_int(pipelined() ? "NX_PIPELINED" : "NX_ASYNC_GPU"), 2, 4));
     g_max_replays = frames;
     g_slot_count = std::min(kMaxSlots, frames * 2);
     VkDevice d = vk_device();
+    parallel_replay_set_queue_family(family);
     g_slot_pools = std::getenv("NX_CB_RESET") == nullptr;
     for (uint32_t k = 0; k < g_slot_count; k++) {
         if (g_slot_pools) {
@@ -430,10 +599,13 @@ VkCommandBuffer frame_begin(bool replay) {
     if (s.serial) retire_through(s.serial);
     janitor_wait(s.reset_done);
     if (g_slot_pools && s.pool_used) p_vkResetCommandPool(vk_device(), s.pool, 0);  // none of its parts is in flight
+    parallel_replay_reset_slot(uint32_t(&s - g_slots));
     s.pool_used = true;
     g_next = (g_next + 1) % g_slot_count;
     g_begin = g_head;
     s.replay = replay, s.part = s.queued = s.waited = 0, s.split_part = -1, s.ok = true;
+    for (auto& sl : s.desc_slabs) sl.avail = 0, sl.layout = VK_NULL_HANDLE;
+    s.desc_slab_next = 0;
     s.begin_ns = plat::monotonic_ns();
     g_plan_dispatches = g_seen_dispatches = 0;
     g_chunking = false;
@@ -513,8 +685,8 @@ VkSemaphore frame_rendered_semaphore(uint32_t image) {
     return g_rendered[image];
 }
 
-void frame_submit(VkSemaphore wait, VkSemaphore signal, std::vector<WriteBack> write_backs, bool wait_done) {
-    if (!g_current) return;
+bool frame_submit(VkSemaphore wait, VkSemaphore signal, std::vector<WriteBack> write_backs, bool wait_done) {
+    if (!g_current) return false;
     Slot& s = *g_current;
     if(s.replay&&synchronous_chunks())++g_sync_chunk_stats.submits;
     g_current = nullptr;
@@ -525,16 +697,51 @@ void frame_submit(VkSemaphore wait, VkSemaphore signal, std::vector<WriteBack> w
     if (s.ok) gpu_busy_part_end(uint32_t(&s - g_slots), s.part, s.cbs[s.part]);
     const bool has_last = s.ok && submit_part(s.cbs[s.part], s.fences[s.part], wait, signal);
     if (has_last) s.queued |= 1u << s.part;
+    const bool complete = s.ok && s.queued == ((1u << (s.part + 1)) - 1);
+    if (!complete) {
+        // No guest results or diagnostic receipts from a partial command sequence.
+        // Drain even early chunks before destroying any captured resource, then
+        // reset every part so abandoned commands can never be submitted later.
+        VkFence fences[kMaxParts];
+        wait_fences(fences, queued_fences(s, kMaxParts, fences));
+        for (uint32_t part=0;part<=s.part;++part)
+            counter_queries_discard(s.cbs[part]);
+        // VUID-vkResetCommandBuffer-commandBuffer-00046: command buffers from pools
+        // created without VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT cannot be
+         // individually reset. Reset the whole slot pool only after the drain.
+        if (g_slot_pools) {
+            if (s.pool && p_vkResetCommandPool(vk_device(), s.pool, 0) != VK_SUCCESS)
+                gpu_hung("failed to reset incomplete submission command pool");
+            s.pool_used = false;
+        } else {
+            for (uint32_t part=0;part<=s.part;++part)
+                if (p_vkResetCommandBuffer(s.cbs[part],0)!=VK_SUCCESS)
+                    gpu_hung("failed to abandon incomplete submission");
+        }
+         if (s.descriptors_used && p_vkResetDescriptorPool(vk_device(), s.descriptors, 0) != VK_SUCCESS)
+             gpu_hung("failed to reset incomplete submission descriptors");
+         s.descriptors_used = false;
+        return false;
+    }
     if (!s.queued) {
         for (uint32_t part=0;part<=s.part && part<kMaxParts;part++) counter_queries_discard(s.cbs[part]);
-        return; // nothing ran: no counter or compute results may be published
+        return false; // nothing ran: no counter or compute results may be published
     }
-    // Timestamp reports are guest-visible results too. They may occur after the
-    // compute split, so only the entire submitted command sequence is sufficient.
+    // Timestamp & occlusion counter reports are guest-visible results. Splatoon 2 reads
+    // ink-coverage occlusion queries (ReportCounter type 1) on the CPU right after submit
+    // to decide ink swimming/coverage, so retire submits with pending counters synchronously
+    // by default (opt-in diagnostic only: NX_ASYNC_COUNTERS=1).
+    static const bool async_counters = [] {
+        const char* e = std::getenv("NX_ASYNC_COUNTERS");
+        return e && e[0] == '1' && e[1] == '\0';
+    }();
+    bool has_counters = false;
     for (uint32_t part=0;part<=s.part && part<kMaxParts;part++)
-        if ((s.queued>>part&1) && counter_queries_pending(s.cbs[part])) wait_done=true;
+        if ((s.queued>>part&1) && counter_queries_pending(s.cbs[part])) has_counters=true;
+    if (has_counters && !async_counters) wait_done=true;
     s.serial = ++g_submitted;
     s.ring_end = g_head;
+    s.wb_ring_end = g_wb_head;
     s.write_backs = std::move(write_backs);
     // The dispatches were in a part that never ran: the buffers hold no results, and copying them back would put the
     // inputs (or older data) over guest memory.
@@ -542,8 +749,20 @@ void frame_submit(VkSemaphore wait, VkSemaphore signal, std::vector<WriteBack> w
     if (s.split_part >= 0 && !has_first) s.write_backs.clear();
     // A graphics texture copy can follow the last compute dispatch. Its mapped
     // bytes become CPU-readable only after the entire submission completes.
-    if (std::any_of(s.write_backs.begin(), s.write_backs.end(),
-                    [](const WriteBack& w) { return w.wait_for_submit; })) wait_done = true;
+    // With NX_ASYNC_LINEAR_READBACK=1 (default; =0 restores synchronous stall),
+    // keep linear texture readbacks pipelined with the slot and expose g_barrier
+    // through gpu_write_back_serial() so MemoryPoolInvalidateMappedRange /
+    // MemoryPoolFinalize wait if needed, avoiding a full GPU fence stall every frame.
+    static const bool async_linear_rb = [] {
+        const char* e = std::getenv("NX_ASYNC_LINEAR_READBACK");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    bool has_linear_wb = false, has_compute_wb = false;
+    for (const WriteBack& w : s.write_backs) {
+        if (w.wait_for_submit) has_linear_wb = true;
+        else has_compute_wb = true;
+    }
+    if (has_linear_wb && !async_linear_rb) wait_done = true;
     if (pipelined()) {
         // At most g_max_replays submits in flight, this one included: the oldest are waited for once this one is
         // queued (before, the rest waited behind them and the GPU idled between the two parts).
@@ -560,24 +779,42 @@ void frame_submit(VkSemaphore wait, VkSemaphore signal, std::vector<WriteBack> w
         // results are: they are in the first part when the split came after the last dispatch that wrote storage.
         if (wait_done) {
             retire_through(s.serial);
-        } else if (!s.write_backs.empty()) {
+        } else if (has_compute_wb) {
             if (has_first && has_last && replay::written_bind_count() == s.binds_at_split) {
                 VkFence fences[kMaxParts];
                 wait_fences(fences, queued_fences(s, uint32_t(s.split_part) + 1, fences));
-                apply_write_backs(s);
+                if (!has_linear_wb && !has_counters) {
+                    apply_write_backs(s);
+                } else {
+                    std::vector<WriteBack> deferred;
+                    deferred.reserve(s.write_backs.size());
+                    for (const WriteBack& w : s.write_backs) {
+                        if (w.wait_for_submit) {
+                            deferred.push_back(w);
+                        } else {
+                            replay::trace_nan_write_back(w.from, w.to, w.size);
+                            apply_write_back(w);
+                        }
+                    }
+                    s.write_backs = std::move(deferred);
+                    g_barrier.store(s.serial, std::memory_order_release);
+                }
                 g_stats.waited_first++;
             } else {
                 retire_through(s.serial);
                 g_stats.waited_whole++;
             }
+        } else if (has_linear_wb || has_counters) {
+            g_barrier.store(s.serial, std::memory_order_release);
         }
-        return;
+        return true;
     }
     if (!s.write_backs.empty()) g_barrier = s.serial;
     // NX_ASYNC_COMPUTE_WAIT=1: submits with compute results are waited for at once, as synchronously (the game then
     // finds them in its memory right after nvnQueueSubmitCommands, without waiting on a sync).
     static const bool compute_wait = std::getenv("NX_ASYNC_COMPUTE_WAIT") != nullptr;
     if (wait_done || (compute_wait && !s.write_backs.empty())) retire_through(s.serial);
+    return true;
 }
 
 void frame_wait_all() {
@@ -627,6 +864,7 @@ Upload frame_upload_alloc(uint64_t size, uint64_t align) {
             }
             log("nvn/vk: upload buffer full (%llu bytes in this submit)", (unsigned long long)(at + size - g_begin));
             g_tail = at + size - g_ring_size;  // this submit wraps over its own first data, as the synchronous path
+            upload_note_overwrite();
             replay::dedup_reset();
             break;
         }
@@ -635,13 +873,40 @@ Upload frame_upload_alloc(uint64_t size, uint64_t align) {
     return {g_ring, off, g_ring_ptr + off};
 }
 
+Upload writeback_upload_alloc(uint64_t size, uint64_t align) {
+    if (!upload_ring_is_uncached_wc() || !async_gpu() || !ensure_wb_ring() || size > g_wb_ring_size / 2)
+        return upload_alloc(size, align);
+    uint64_t at = (g_wb_head + align - 1) & ~(align - 1);
+    if (at % g_wb_ring_size + size > g_wb_ring_size) at += g_wb_ring_size - at % g_wb_ring_size;
+    while (at + size > g_wb_tail + g_wb_ring_size) {
+        if (!retire_oldest()) return upload_alloc(size, align);
+    }
+    g_wb_head = at + size;
+    uint64_t off = at % g_wb_ring_size;
+    return {g_wb_ring, off, g_wb_ring_ptr + off};
+}
+
 VkDescriptorSet frame_descriptor_set(VkDescriptorSetLayout layout) {
     if (!g_current) return VK_NULL_HANDLE;
     Slot& s = *g_current;
     if (!s.descriptors) s.descriptors = make_descriptor_pool();
     s.descriptors_used = true;
+    for (auto& sl : s.desc_slabs) {
+        if (sl.avail && sl.layout == layout) return sl.sets[--sl.avail];
+    }
+    VkDescriptorSetLayout batch_layouts[16];
+    for (int k = 0; k < 16; ++k) batch_layouts[k] = layout;
     VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     ai.descriptorPool = s.descriptors;
+    ai.descriptorSetCount = 16;
+    ai.pSetLayouts = batch_layouts;
+    auto& dst = s.desc_slabs[s.desc_slab_next++ & 15u];
+    if (p_vkAllocateDescriptorSets(vk_device(), &ai, dst.sets) == VK_SUCCESS) {
+        dst.layout = layout;
+        dst.avail = 15;
+        return dst.sets[15];
+    }
+    dst.avail = 0;
     ai.descriptorSetCount = 1;
     ai.pSetLayouts = &layout;
     VkDescriptorSet set = VK_NULL_HANDLE;
@@ -654,8 +919,16 @@ VkDescriptorSet frame_descriptor_set(VkDescriptorSetLayout layout) {
 // can observe depends on them: compute results are in guest memory when gpu_submit returns, the GPU reads its inputs
 // from the ring (never from guest memory), and images, descriptor pools and ring stretches are kept until their
 // submit is retired. So it is 0 there too, and those calls neither wait nor take the GPU lock.
-uint64_t gpu_serial() { return async_gpu() && !pipelined() ? g_submitted.load() : 0; }
-uint64_t gpu_write_back_serial() { return async_gpu() && !pipelined() ? g_barrier.load() : 0; }
+uint64_t gpu_write_back_serial() {
+    if (!async_gpu()) return 0;
+    const uint64_t b = g_barrier.load(std::memory_order_acquire);
+    return b > g_completed.load(std::memory_order_acquire) ? b : 0;
+}
+uint64_t gpu_serial() {
+    if (!async_gpu()) return 0;
+    if (!pipelined()) return g_submitted.load();
+    return gpu_write_back_serial();
+}
 
 // Retire only submissions whose fences are already signaled. A zero-timeout
 // NVN sync query must never wait on an unfinished GPU fence or GPU-lock owner.
@@ -678,7 +951,7 @@ bool gpu_poll(uint64_t serial) {
 }
 
 bool gpu_wait(uint64_t serial) {
-    if (!serial || pipelined() || g_completed >= serial) return false;
+    if (!serial || g_completed >= serial) return false;
     uint64_t t0 = plat::monotonic_ns();
     std::lock_guard lk(gpu_lock());
     if (g_completed < serial) retire_through(serial);
@@ -687,6 +960,7 @@ bool gpu_wait(uint64_t serial) {
 }
 
 void release_bulk_image_memory(VkDeviceMemory);
+size_t flush_pending_image_memory_frees(size_t max_count);
 size_t retirement_idle_count();
 uint64_t retirement_idle_bytes();
 void trim_idle_image_memory();
@@ -745,18 +1019,29 @@ void free_retired_images(uint64_t completed) {
         if (g_reuse_clock % 3600 == 0 && g_reused) log("nvn/vk: %llu images reused", (unsigned long long)g_reused);
         auto done = std::stable_partition(g_grave.begin(), g_grave.end(),
                                           [&](const auto& e) { return e.first > completed; });
-        for (auto it = done; it != g_grave.end(); ++it) dead.push_back(std::move(it->second));
-        g_grave.erase(done, g_grave.end());
+        const size_t total_done = size_t(g_grave.end() - done);
+        constexpr size_t kMaxRetirePerCall = 12;
+        const size_t take = total_done > kMaxRetirePerCall ? kMaxRetirePerCall : total_done;
+        for (size_t i = 0; i < take; ++i) dead.push_back(std::move(done[i].second));
+        // Re-park remaining completed entries with serial 0 so they drain smoothly over subsequent frames.
+        for (size_t i = take; i < total_done; ++i) done[i].first = 0;
+        g_grave.erase(done, done + take);
     lap(1);
     }
     std::vector<RetiredStagingBuffer> staging;
+    std::vector<RetiredStagingBuffer> readbacks;
     {
         std::lock_guard lk(g_grave_lock);
         auto done = std::stable_partition(g_staging.begin(), g_staging.end(),
                                           [&](const auto& e) { return e.serial > completed; });
         for (auto it = done; it != g_staging.end(); ++it) staging.push_back(*it);
         g_staging.erase(done, g_staging.end());
+        auto rdone = std::stable_partition(g_readback.begin(), g_readback.end(),
+                                           [&](const auto& e) { return e.serial > completed; });
+        for (auto it = rdone; it != g_readback.end(); ++it) readbacks.push_back(*it);
+        g_readback.erase(rdone, g_readback.end());
     }
+    for (auto r : readbacks) destroy_staging(r);
     const uint64_t staging_now=plat::monotonic_ns();
     g_staging_pool.trim(staging_now,10'000'000'000ull,destroy_staging);
     for(auto r:staging)if(!staging_reuse_on()||!g_staging_pool.retire(r,completed,staging_now,destroy_staging))destroy_staging(r);
@@ -792,6 +1077,8 @@ void free_retired_images(uint64_t completed) {
         image_stats_sub(img->nvn_format, img->bytes);  // PATCH-IMGSTATS
         img->image = VK_NULL_HANDLE, img->memory = VK_NULL_HANDLE, img->view = VK_NULL_HANDLE;
     }
+    flush_pending_image_memory_frees(4);
+    lap(8);
     if(detailed) {
         const auto entries=dead.size();
         held.clear();dead.clear();
@@ -881,6 +1168,50 @@ Upload staging_alloc(uint64_t size) {
     }
     std::lock_guard lk(g_grave_lock);
     g_staging.push_back({g_submitted+1,size,req.size,0,buffer,memory,static_cast<uint8_t*>(p)});
+    return {buffer, 0, static_cast<uint8_t*>(p)};
+}
+
+// Dedicated host-cached staging buffer for GPU->CPU linear texture readback.
+// Uses the persistent 64 MiB HOST_CACHED write-back ring (avoiding per-call
+// vkCreateBuffer + vkAllocateMemory kernel allocations 13x/frame) and falls back
+// to a standalone allocation only for oversized (>32 MiB) readbacks.
+Upload readback_alloc(uint64_t size) {
+    if (size && size <= (32ull << 20)) return writeback_upload_alloc(size, 16);
+    VkDevice d = vk_device();
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.size = size;
+    bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    if (p_vkCreateBuffer(d, &bi, nullptr, &buffer) != VK_SUCCESS) return upload_alloc(size, 16);
+    VkMemoryRequirements req{};
+    p_vkGetBufferMemoryRequirements(d, buffer, &req);
+    constexpr VkMemoryPropertyFlags kPlain =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    constexpr VkMemoryPropertyFlags kCached = kPlain | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    VkPhysicalDeviceMemoryProperties mp{};
+    p_vkGetPhysicalDeviceMemoryProperties(vk_physical(), &mp);
+    uint32_t mtype = UINT32_MAX;
+    for (uint32_t k = 0; k < mp.memoryTypeCount; ++k) {
+        if (((req.memoryTypeBits >> k) & 1u) && (mp.memoryTypes[k].propertyFlags & kCached) == kCached) {
+            mtype = k;
+            break;
+        }
+    }
+    if (mtype == UINT32_MAX) mtype = memory_type(req.memoryTypeBits, kPlain);
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = mtype;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    void* p = nullptr;
+    if (p_vkAllocateMemory(d, &ai, nullptr, &memory) != VK_SUCCESS ||
+        p_vkBindBufferMemory(d, buffer, memory, 0) != VK_SUCCESS ||
+        p_vkMapMemory(d, memory, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS) {
+        if (buffer) p_vkDestroyBuffer(d, buffer, nullptr);
+        if (memory) p_vkFreeMemory(d, memory, nullptr);
+        return upload_alloc(size, 16);
+    }
+    std::lock_guard lk(g_grave_lock);
+    g_readback.push_back({g_submitted + 1, size, req.size, 0, buffer, memory, static_cast<uint8_t*>(p)});
     return {buffer, 0, static_cast<uint8_t*>(p)};
 }
 

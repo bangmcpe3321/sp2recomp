@@ -1,0 +1,37 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_depth;
+layout(set = 0, binding = 1, r32f) uniform writeonly image2D u_out_depth;
+layout(set = 0, binding = 2, rg16f) uniform writeonly image2D u_out_mv;
+
+layout(push_constant) uniform Push {
+    mat4  currNdcToPrevClip; // column-major GLSL mat4 = prevProj * prevView * inv(currView) * inv(currProj)
+    vec4  depthCrop;         // xy = uv origin, zw = uv extent inside depth texture
+    uvec4 params;            // x = out_w, y = out_h, z = has_prev (0/1), w = reserved
+} pc;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.params.x || gid.y >= pc.params.y) return;
+    vec2 curr_uv = (vec2(gid) + 0.5) / vec2(pc.params.x, pc.params.y);
+    vec2 sample_uv = pc.depthCrop.xy + curr_uv * pc.depthCrop.zw;
+    float d = textureLod(u_depth, sample_uv, 0.0).r;
+    d = clamp(d, 0.0, 1.0);
+    imageStore(u_out_depth, ivec2(gid), vec4(d, 0.0, 0.0, 0.0));
+
+    vec2 mv = vec2(0.0);
+    if (pc.params.z != 0u) {
+        // Splatoon 2 verified convention:
+        // - negative-height viewport -> ndc.y = 1.0 - 2.0 * uv.y
+        // - OpenGL [-1, 1] clip Z mapped to standard-Z [0, 1] depth -> ndc.z = d * 2.0 - 1.0
+        vec4 ndc = vec4(curr_uv.x * 2.0 - 1.0, 1.0 - curr_uv.y * 2.0, d * 2.0 - 1.0, 1.0);
+        vec4 prev_clip = pc.currNdcToPrevClip * ndc;
+        if (prev_clip.w > 1e-5) {
+            vec2 prev_ndc = prev_clip.xy / prev_clip.w;
+            vec2 prev_uv = vec2(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+            mv = clamp(prev_uv - curr_uv, vec2(-2.0), vec2(2.0));
+        }
+    }
+    imageStore(u_out_mv, ivec2(gid), vec4(mv, 0.0, 0.0));
+}

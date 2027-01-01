@@ -17,6 +17,12 @@
 #include "nvn_stats.h"
 #include "platform.h"
 #include "buffer_range_fastpath.h"
+#include "upload_cache_epoch.h"
+#include "handle_invalidation.h"
+
+namespace nx::nvn {
+Upload writeback_upload_alloc(uint64_t size, uint64_t align);
+}  // namespace nx::nvn
 
 namespace nx::nvn::replay {
 
@@ -40,6 +46,27 @@ UploadRangeFilter g_written_filter;
 uint64_t g_written_filter_queries=0,g_written_filter_negatives=0,g_written_exact_queries=0;
 bool g_read = false;  // a copy was bound for reading since the last write_after_read
 uint64_t g_binds = 0;  // written_bind calls, ever (nvn_frames.cpp: did a dispatch write storage after the split)
+uint64_t g_untracked = 0, g_submit_untracked = 0;
+std::vector<VkDescriptorBufferInfo> g_native_written_uploads;
+bool g_native_written_overflow = false;
+bool native_written_tracking() {
+    static const bool on = [] { const char* e = std::getenv("NX_RT_NATIVE_VERTEX_CAPTURE"); return e && std::strcmp(e, "1") == 0; }();
+    return on;
+}
+void native_storage_track(VkDescriptorBufferInfo info) {
+    if (!native_written_tracking()) return;
+    if (!info.buffer || !info.range || info.range == VK_WHOLE_SIZE || info.range > UINT64_MAX - info.offset) {
+        g_native_written_overflow = true;
+        return;
+    }
+    for (const auto& old : g_native_written_uploads)
+        if (old.buffer == info.buffer && old.offset == info.offset && old.range == info.range) return;
+    // ponytail: one-shot diagnostic history only; reject beyond 4096 allocations,
+    // rather than grow unbounded. General resource versioning belongs elsewhere.
+    if (g_native_written_uploads.size() == 4096) { g_native_written_overflow = true; return; }
+    g_native_written_uploads.push_back(info);
+}
+void native_written_track(const Region& r) { native_storage_track({r.up.buffer, r.up.offset, r.cap}); }
 uint64_t g_shared = 0, g_merged = 0, g_composed = 0, g_indirect = 0;  // for written_log
 
 // The regions overlapping [p, p + size), in address order.
@@ -53,7 +80,7 @@ std::vector<It> overlapping(const uint8_t* p, uint64_t size) {
 
 // `bytes` of upload memory whose byte `anchor` is kAlign aligned (so it can start a binding).
 Upload alloc_anchored(uint64_t bytes, uint64_t anchor) {
-    Upload u = upload_alloc(bytes + kAlign, kAlign);
+    Upload u = nx::nvn::writeback_upload_alloc(bytes + kAlign, kAlign);
     uint64_t shift = (kAlign - anchor % kAlign) % kAlign;
     u.offset += shift, u.ptr += shift;
     return u;
@@ -122,6 +149,24 @@ bool written_ranges_present(){return !g_regions.empty();}
 
 uint64_t written_bind_count() { return g_binds; }
 void written_count_bind() { g_binds++; }
+uint64_t written_untracked_count() { return g_untracked; }
+bool written_untracked_present() { return g_untracked != g_submit_untracked; }
+void written_count_untracked() { ++g_untracked; }
+void written_track_storage(VkDescriptorBufferInfo info) { native_storage_track(info); }
+
+bool written_upload_overlaps(VkBuffer buffer, uint64_t offset, uint64_t bytes) {
+    if (!native_written_tracking() || g_native_written_overflow || !buffer || !bytes || bytes > UINT64_MAX - offset) return true;
+    for (const auto& r : g_native_written_uploads) {
+        if (r.buffer != buffer) continue;
+        if (r.range > UINT64_MAX - r.offset || r.offset + r.range > UINT64_MAX - 255) return true;
+        // Robustness2 may round the descriptor range up to its reported alignment;
+        // admission requires <= kAlign (256); 255 extra bytes conservatively cover
+        // every supported rounding (including bindings at a region sub-offset).
+        const uint64_t end = r.offset + r.range + 255;
+        if (offset < end && r.offset < offset + bytes) return true;
+    }
+    return false;
+}
 
 Upload written_bind(VkCommandBuffer cb, const uint8_t* p, uint64_t size, uint64_t padded) {
     g_binds++;
@@ -142,7 +187,7 @@ Upload written_bind(VkCommandBuffer cb, const uint8_t* p, uint64_t size, uint64_
     r.up = alloc_anchored(r.cap, off);
     std::memcpy(r.up.ptr, lo, n);
     std::memset(r.up.ptr + n, 0, r.cap - n);
-    r.before = std::make_shared<std::vector<uint8_t>>(r.up.ptr, r.up.ptr + n);
+    r.before = std::make_shared<std::vector<uint8_t>>(lo, lo + n);
     for (It it : old)  // their parts: as they were before their own GPU writes
         if (it->second.before)
             std::memcpy(r.before->data() + (it->first - lo), it->second.before->data(), it->second.before->size());
@@ -153,6 +198,7 @@ Upload written_bind(VkCommandBuffer cb, const uint8_t* p, uint64_t size, uint64_
     }
     dedup_invalidate(lo, n);  // copies of these bytes made earlier in the submit are not what later work reads
     It it = g_regions.emplace(lo, r).first;
+    native_written_track(r); // retain old allocations after merges until the submit resets
     if(buffer_range_fastpath_on())g_written_filter.add(reinterpret_cast<uintptr_t>(lo),n);
     return at(it, off);
 }
@@ -205,7 +251,21 @@ bool written_indirect(VkCommandBuffer cb, const uint8_t* p) {
     return true;
 }
 
+struct VbUploadHint {
+    const uint8_t* ptr = nullptr;
+    uint64_t size = 0;
+    uint64_t padded = 0;
+    uint64_t epoch = 0;
+    Upload upload{};
+};
+static constexpr size_t kVbUploadHintSlots = 1024;
+static VbUploadHint g_vb_upload_hints[kVbUploadHintSlots][2];
+static uint8_t g_vb_hint_next[kVbUploadHintSlots] = {};
+static uint64_t g_vb_hint_hits = 0, g_vb_hint_misses = 0;
+
 bool draw_inputs(VkCommandBuffer cb, const ShaderInfo* vs, bool indexed, const Cmd& c, DrawInputs& in) {
+    static const bool no_dedup = std::getenv("NX_NO_DEDUP") != nullptr;
+    const bool can_hint = !no_dedup && !draw_slow(~0u);
     // Vertex buffers: the bound ranges of the streams the vertex shader reads (the pipeline declares no others).
     for (const ShaderIo& io : vs->refl.inputs)
         if (io.location < g_state.attribs.size() && g_state.attribs[io.location].stream < 15)
@@ -215,7 +275,42 @@ bool draw_inputs(VkCommandBuffer cb, const ShaderInfo* vs, bool indexed, const C
         const Range& r = g_state.vertex_buffers[s];
         const uint8_t* p = r.address ? guest_bytes(r.address) : nullptr;
         uint64_t size = p ? std::min<uint64_t>(r.size, 64ull << 20) : 0;
-        in.vertex[s] = read_upload(cb, p, size, std::max<uint64_t>((size + 15) & ~15ull, 16), 16);
+        uint64_t padded = std::max<uint64_t>((size + 15) & ~15ull, 16);
+        in.vertex_bytes[s] = size;
+        const bool disjoint = !written_ranges_present() || (nx::nvn::buffer_range_fastpath_on() && !written_overlaps(p, size));
+        const uint64_t epoch = nx::nvn::g_vb_ib_epoch;
+        const size_t slot = ((reinterpret_cast<uintptr_t>(p) >> 4) ^ (reinterpret_cast<uintptr_t>(p) >> 12) ^ (size >> 4)) & (kVbUploadHintSlots - 1);
+        if (can_hint && disjoint && epoch != 0 && p && size) {
+            bool hit = false;
+            for (size_t w = 0; w < 2; ++w) {
+                const VbUploadHint& h = g_vb_upload_hints[slot][w];
+                if (h.epoch == epoch && h.ptr == p && h.size == size && h.padded == padded) {
+                    ++g_vb_hint_hits;
+                    in.vertex[s] = h.upload;
+                    hit = true;
+                    break;
+                }
+            }
+            if (hit) continue;
+        }
+        Upload u = read_upload(cb, p, size, padded, 16);
+        in.vertex[s] = u;
+        if (can_hint && disjoint && epoch != 0 && p && size) {
+            ++g_vb_hint_misses;
+            if (nx::nvn::g_vb_ib_epoch == epoch &&
+                (!written_ranges_present() || (nx::nvn::buffer_range_fastpath_on() && !written_overlaps(p, size)))) {
+                size_t victim = g_vb_hint_next[slot] & 1u;
+                for (size_t w = 0; w < 2; ++w) {
+                    if (g_vb_upload_hints[slot][w].epoch != epoch || g_vb_upload_hints[slot][w].ptr == p) {
+                        victim = w;
+                        break;
+                    }
+                }
+                if (victim == (g_vb_hint_next[slot] & 1u)) g_vb_hint_next[slot] ^= 1u;
+                g_vb_upload_hints[slot][victim] = {p, size, padded, epoch, u};
+                nx::nvn::vb_ib_hint_mark_pages(p, size);
+            }
+        }
     }
     if (!indexed) return true;
     uint32_t count = uint32_t(c.i[0]);
@@ -228,12 +323,14 @@ bool draw_inputs(VkCommandBuffer cb, const ShaderInfo* vs, bool indexed, const C
         static int logs = 0;
         if (written_overlaps(p, count) && logs++ < 16) log("nvn: 8-bit indices written by a dispatch: stale");
         in.index = upload_alloc(uint64_t(count) * 2, 16);
+        in.index_bytes = uint64_t(count) * 2;
         auto* d = reinterpret_cast<uint16_t*>(in.index.ptr);
         for (uint32_t k = 0; k < count; k++) d[k] = p[k];
         in.index_type = VK_INDEX_TYPE_UINT16;
         return true;
     }
     uint64_t bytes = uint64_t(count) * index_size(c.mask);
+    in.index_bytes = bytes;
     if (!written_read(cb, p, bytes, bytes, index_size(c.mask), in.index)) in.index = upload(p, bytes, 16);
     return true;
 }
@@ -480,11 +577,21 @@ std::vector<WriteBack> written_take() {
     return v;
 }
 
-void written_reset() { g_regions.clear(), g_read = false; if(buffer_range_fastpath_on())g_written_filter.reset(); }
+void written_reset() {
+    g_regions.clear(), g_read = false;
+    g_submit_untracked = g_untracked;
+    g_native_written_uploads.clear();
+    g_native_written_overflow = false;
+    if (buffer_range_fastpath_on()) g_written_filter.reset();
+    for (auto& set : g_vb_upload_hints) for (auto& h : set) h.epoch = 0;
+    std::memset(g_vb_hint_next, 0, sizeof g_vb_hint_next);
+}
 
 void written_range_fastpath_log(){
     if(buffer_range_fastpath_on())log("nvn: buffer range fast path: %llu queries, %llu proven-disjoint filter answers, %llu exact overlap queries; %zu bytes fixed; GPU-written reads retain original composition",
         (unsigned long long)g_written_filter_queries,(unsigned long long)g_written_filter_negatives,(unsigned long long)g_written_exact_queries,sizeof g_written_filter);
+    log("nvn: vertex upload hints: %llu hits, %llu misses; %zu bytes fixed",
+        (unsigned long long)g_vb_hint_hits, (unsigned long long)g_vb_hint_misses, sizeof g_vb_upload_hints);
 }
 
 void written_log() {
@@ -515,6 +622,14 @@ void apply_write_back(const WriteBack& w) {
     }
     const uint8_t* was = w.before->data();
     uint64_t k = 0;
+    for (; k + 64 <= w.size; k += 64) {
+        if (std::memcmp(w.from + k, was + k, 64) == 0) continue;
+        for (uint64_t j = k; j < k + 64; j += 8) {
+            if (std::memcmp(w.from + j, was + j, 8) == 0) continue;
+            for (uint64_t b = j; b < j + 8; b += 4)
+                if (std::memcmp(w.from + b, was + b, 4) != 0) std::memcpy(w.to + b, w.from + b, 4);
+        }
+    }
     for (; k + 8 <= w.size; k += 8) {
         if (std::memcmp(w.from + k, was + k, 8) == 0) continue;
         for (uint64_t b = k; b < k + 8; b += 4)

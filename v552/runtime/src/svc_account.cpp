@@ -1,11 +1,19 @@
 // acc:u0 (accounts) and the storage objects am hands out (launch parameters).
+// Private fast6 override adding NX_NICKNAME + OpenPak/online display_name fallback.
 #include "ipc.h"
+#include "online_provider.h"
+
+#include <atomic>
+#include <cctype>
+#include <cstdlib>
+#include <cstring>
+#include <string>
 
 namespace nx {
 
 // One local user.
 constexpr uint64_t kUserLo = 0x0000000000000001ull, kUserHi = 0x4E58485553455231ull;
-const char kNickname[] = "Zagreus";
+const char kDefaultNickname[] = "Zagreus";
 
 // IStorage / IStorageAccessor over a byte blob (am's storage objects).
 std::shared_ptr<Service> make_storage(std::vector<uint8_t> data) {
@@ -40,6 +48,55 @@ std::shared_ptr<Service> preselected_user_storage() {
 
 namespace {
 
+std::string trim_copy(std::string s) {
+    while (!s.empty() && static_cast<unsigned char>(s.front()) <= 0x20) s.erase(s.begin());
+    while (!s.empty() && static_cast<unsigned char>(s.back()) <= 0x20) s.pop_back();
+    return s;
+}
+
+void resolve_nickname(char out[0x20]) {
+    std::memset(out, 0, 0x20);
+    std::string src;
+    if (const char* env = std::getenv("NX_NICKNAME"); env && *env) {
+        src = trim_copy(env);
+    }
+    if (src.empty()) {
+        src = trim_copy(nx::online::get_nickname());
+    }
+    if (src.empty()) {
+        src = kDefaultNickname;
+    }
+
+    // Copy up to 10 UTF-8 code points and <= 31 bytes (Switch ProfileBase limit).
+    size_t dst_len = 0;
+    size_t cp_count = 0;
+    for (size_t i = 0; i < src.size() && cp_count < 10;) {
+        unsigned char c = static_cast<unsigned char>(src[i]);
+        if (c < 0x20 || c == 0x7F) {
+            ++i;
+            continue;
+        }
+        size_t seq = 1;
+        if ((c & 0xE0) == 0xC0) seq = 2;
+        else if ((c & 0xF0) == 0xE0) seq = 3;
+        else if ((c & 0xF8) == 0xF0) seq = 4;
+        if (i + seq > src.size()) break;
+        if (dst_len + seq > 31) break;
+        std::memcpy(out + dst_len, src.data() + i, seq);
+        dst_len += seq;
+        i += seq;
+        ++cp_count;
+    }
+    if (dst_len == 0) {
+        std::memcpy(out, kDefaultNickname, sizeof(kDefaultNickname));
+    }
+
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        log("acc: profile nickname='%s'", out);
+    }
+}
+
 void push_uid(IpcCtx& c) {
     c.push<uint64_t>(kUserLo);
     c.push<uint64_t>(kUserHi);
@@ -60,7 +117,7 @@ std::shared_ptr<Service> profile() {
         push_uid(c);
         c.push<uint64_t>(0);
         char name[0x20] = {};
-        std::memcpy(name, kNickname, sizeof kNickname);
+        resolve_nickname(name);
         for (char ch : name) c.push<char>(ch);
     };
     s->cmds[0] = [base](IpcCtx& c) {  // Get(out UserData buffer) -> ProfileBase

@@ -11,6 +11,8 @@
 #include <filesystem>
 #include <thread>
 
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <psapi.h>
 #include <xaudio2.h>
@@ -23,6 +25,13 @@
 #include <nx/game.h>
 #include <nx/runtime.h>
 #include <nx/mesh_failure_capture.h>
+#include <nx/offline_octo_round_ui.h>
+#include <nx/offline_octo_roster.h>
+#include <nx/offline_octo_splatfest.h>
+#include <nx/offline_octo_replay.h>
+#include <nx/offline_octo_selector.h>
+#include <nx/offline_octo_standalone.h>
+#include <nx/versus_recon_bots.h>
 
 #include "kernel.h"
 #include "nvn/nvn_shader_progress.h"
@@ -31,14 +40,18 @@
 #include "host_aes128.h"
 #include "platform.h"
 #include "display_settings.h"
+#include "discord_presence.h"
 #include "pc_input_bindings.h"
 #include "mouse_gyro.h"
 #include "mouse_auto_capture.h"
 #include "mouse_cursor_clip.h"
 #include "switch_pro_win.h"
 #include "timer_win.h"  // PATCH-TIMER-RESOLUTION
+#include "dev_stage_jump.h"
 
 namespace nx::nvn { void save_pipeline_cache_on_exit(); }
+
+extern "C" void nx_versus_debug_udp_send(const char*, int) {}
 
 namespace nx {
 namespace {
@@ -56,8 +69,482 @@ namespace nx::plat {
 
 // ---- memory ---------------------------------------------------------------------------------------------------
 
+namespace {
+
+struct WwRegion {
+    uintptr_t base = 0;
+    size_t size = 0;
+};
+
+constexpr uint32_t kMaxWwRegions = 64;
+std::mutex g_ww_mu;
+WwRegion g_ww_regions[kMaxWwRegions]{};
+std::atomic<uint32_t> g_ww_region_count{0};
+
+constexpr uintptr_t kWwChunkShift = 21;
+constexpr uintptr_t kWwChunkSize = uintptr_t(1) << kWwChunkShift;  // 2 MiB
+constexpr uint32_t kMaxWwChunks = 2048;  // covers up to 4 GiB of actively used chunks
+constexpr uint32_t kWwChunkKeySlots = 4096;
+constexpr uint32_t kWwChunkKeyMask = kWwChunkKeySlots - 1;
+
+constexpr uintptr_t kWwChunkKeyPresent = uintptr_t(1);
+constexpr uintptr_t kWwChunkKeyBlacklisted = uintptr_t(2);
+constexpr uintptr_t kWwChunkKeyFlags = kWwChunkKeyPresent | kWwChunkKeyBlacklisted;
+
+struct WwChunk {
+    uintptr_t base = 0;
+    size_t size = 0;
+    uint32_t key_slot = 0;
+    uint8_t hot_strikes = 0;
+    std::atomic<bool> blacklisted{false};
+    std::atomic<bool> tex_watched{false};
+    std::atomic<uint32_t> last_dirty_epoch{0};
+    std::atomic<uint32_t> last_drained_epoch{0};
+    std::atomic<uint32_t> last_active_epoch{0};
+    std::atomic<uint32_t> min_valid_epoch{0};
+};
+
+struct TexWatch {
+    uintptr_t base = 0;
+    uintptr_t end = 0;
+    std::atomic<bool> dirty{true};
+    uint64_t checked_frame = UINT64_MAX;
+};
+constexpr uint32_t kMaxTexWatches = 32;
+TexWatch g_tex_watches[kMaxTexWatches]{};
+std::atomic<uint32_t> g_tex_watch_count{0};
+std::atomic<uint64_t> g_tex_watch_clean_hits{0};
+std::atomic<uint64_t> g_tex_watch_dirty_misses{0};
+
+std::mutex g_ww_chunk_mu;
+WwChunk g_ww_chunks[kMaxWwChunks]{};
+std::atomic<uintptr_t> g_ww_chunk_keys[kWwChunkKeySlots]{};  // chunk_base_aligned | flags (0 = empty)
+uint16_t g_ww_chunk_key_indices[kWwChunkKeySlots]{};
+std::atomic<uint32_t> g_ww_chunk_count{0};
+std::atomic<uint32_t> g_ww_blacklisted_chunks{0};
+std::atomic<uint64_t> g_ww_syscalls_skipped{0};
+
+inline uint32_t ww_chunk_hash(uintptr_t chunk_idx) {
+    return uint32_t(((chunk_idx ^ (chunk_idx >> 16)) * 0x9e3779b1u) & kWwChunkKeyMask);
+}
+
+// Returns 0 = not tracked, 1 = tracked & clean, 2 = tracked & blacklisted.
+inline uint8_t ww_chunk_lookup_lockfree(uintptr_t chunk_base_aligned, uint16_t* out_idx = nullptr) {
+    const uint32_t slot = ww_chunk_hash(chunk_base_aligned >> kWwChunkShift);
+    for (uint32_t i = 0; i < kWwChunkKeySlots; ++i) {
+        const uint32_t pos = (slot + i) & kWwChunkKeyMask;
+        const uintptr_t k = g_ww_chunk_keys[pos].load(std::memory_order_acquire);
+        if (k == 0) return 0;
+        if ((k & ~kWwChunkKeyFlags) == chunk_base_aligned) {
+            if (out_idx) *out_idx = g_ww_chunk_key_indices[pos];
+            return (k & kWwChunkKeyBlacklisted) ? 2 : 1;
+        }
+    }
+    return 0;
+}
+
+inline uint8_t ww_chunk_state_lockfree(uintptr_t chunk_base_aligned) {
+    return ww_chunk_lookup_lockfree(chunk_base_aligned, nullptr);
+}
+
+void register_ww_region(void* base, size_t size) {
+    if (!base || !size) return;
+    std::lock_guard<std::mutex> lk(g_ww_mu);
+    const uint32_t n = g_ww_region_count.load(std::memory_order_relaxed);
+    if (n >= kMaxWwRegions) {
+        nx::log("win: write-watch region table full (%u); region %p..%p untracked",
+                kMaxWwRegions, base, static_cast<uint8_t*>(base) + size);
+        return;
+    }
+    g_ww_regions[n] = {reinterpret_cast<uintptr_t>(base), size};
+    g_ww_region_count.store(n + 1, std::memory_order_release);
+}
+
+}  // namespace
+
+bool write_watch_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("NX_WRITE_WATCH");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    return on;
+}
+
+bool write_watch_covers(uintptr_t addr, uint64_t size) {
+    if (!size || !write_watch_enabled()) return false;
+    if (size - 1 > UINTPTR_MAX - addr) return false;
+    const uintptr_t end = addr + size;
+    const uint32_t n = g_ww_region_count.load(std::memory_order_acquire);
+    for (uint32_t i = 0; i < n; ++i) {
+        const WwRegion& r = g_ww_regions[i];
+        if (addr >= r.base && end <= r.base + r.size) return true;
+    }
+    return false;
+}
+
+uint32_t write_watch_chunk_count() {
+    return g_ww_chunk_count.load(std::memory_order_acquire);
+}
+
+uint32_t write_watch_blacklisted_count() {
+    return g_ww_blacklisted_chunks.load(std::memory_order_acquire);
+}
+
+uint64_t write_watch_syscalls_skipped() {
+    return g_ww_syscalls_skipped.load(std::memory_order_relaxed);
+}
+
+uint16_t write_watch_chunk_index_if_single(uintptr_t addr, uint64_t size) {
+    if (!size || !write_watch_enabled() || size - 1 > UINTPTR_MAX - addr) return UINT16_MAX;
+    const uintptr_t first_chunk = addr >> kWwChunkShift;
+    const uintptr_t last_chunk = (addr + size - 1) >> kWwChunkShift;
+    if (first_chunk != last_chunk) return UINT16_MAX;
+    uint16_t idx = UINT16_MAX;
+    if (ww_chunk_lookup_lockfree(first_chunk << kWwChunkShift, &idx) != 1) return UINT16_MAX;
+    return idx;
+}
+
+bool write_watch_chunk_fast_clean(uint16_t chunk_idx, uint32_t since_epoch, uint32_t cur_ep) {
+    if (chunk_idx >= g_ww_chunk_count.load(std::memory_order_relaxed)) return false;
+    WwChunk& c = g_ww_chunks[chunk_idx];
+    if (c.blacklisted.load(std::memory_order_relaxed)) return false;
+    if (c.last_drained_epoch.load(std::memory_order_relaxed) != cur_ep) return false;
+    if (c.last_active_epoch.load(std::memory_order_relaxed) != cur_ep)
+        c.last_active_epoch.store(cur_ep, std::memory_order_relaxed);
+    if (since_epoch < c.min_valid_epoch.load(std::memory_order_relaxed)) return false;
+    return c.last_dirty_epoch.load(std::memory_order_relaxed) < since_epoch;
+}
+
+bool write_watch_chunk_is_drained(uint16_t chunk_idx, uint32_t since_epoch, uint32_t cur_ep) {
+    if (chunk_idx >= g_ww_chunk_count.load(std::memory_order_relaxed)) return false;
+    WwChunk& c = g_ww_chunks[chunk_idx];
+    if (c.blacklisted.load(std::memory_order_relaxed)) return false;
+    if (c.last_drained_epoch.load(std::memory_order_relaxed) != cur_ep) return false;
+    if (c.last_active_epoch.load(std::memory_order_relaxed) != cur_ep)
+        c.last_active_epoch.store(cur_ep, std::memory_order_relaxed);
+    return since_epoch >= c.min_valid_epoch.load(std::memory_order_relaxed);
+}
+
+bool write_watch_range_drained(uintptr_t addr, uint64_t size, uint32_t since_epoch, uint32_t cur_ep) {
+    if (!size || !write_watch_enabled() || size - 1 > UINTPTR_MAX - addr) return false;
+    const uintptr_t first_chunk = addr >> kWwChunkShift;
+    const uintptr_t last_chunk = (addr + size - 1) >> kWwChunkShift;
+    for (uintptr_t c = first_chunk;; ++c) {
+        uint16_t idx = UINT16_MAX;
+        if (ww_chunk_lookup_lockfree(c << kWwChunkShift, &idx) != 1) return false;
+        if (!write_watch_chunk_is_drained(idx, since_epoch, cur_ep)) return false;
+        if (c == last_chunk) break;
+    }
+    return true;
+}
+
+void write_watch_mark_chunk_dirty(uintptr_t addr, uint64_t size, uint32_t epoch) {
+    if (!size || !write_watch_enabled() || size - 1 > UINTPTR_MAX - addr) return;
+    const uintptr_t end = addr + size;
+    const uint32_t tw_n = g_tex_watch_count.load(std::memory_order_acquire);
+    for (uint32_t i = 0; i < tw_n; ++i) {
+        TexWatch& w = g_tex_watches[i];
+        if (addr < w.end && end > w.base) {
+            w.dirty.store(true, std::memory_order_release);
+        }
+    }
+    const uintptr_t first_chunk = addr >> kWwChunkShift;
+    const uintptr_t last_chunk = (end - 1) >> kWwChunkShift;
+    for (uintptr_t c = first_chunk;; ++c) {
+        uint16_t idx = UINT16_MAX;
+        if (ww_chunk_lookup_lockfree(c << kWwChunkShift, &idx) != 0 && idx < kMaxWwChunks) {
+            auto& d = g_ww_chunks[idx].last_dirty_epoch;
+            if (d.load(std::memory_order_relaxed) < epoch)
+                d.store(epoch, std::memory_order_relaxed);
+        }
+        if (c == last_chunk) break;
+    }
+}
+
+bool write_watch_chunk_blacklisted(uintptr_t addr, uint64_t size) {
+    if (!size || !write_watch_enabled()) return false;
+    if (size - 1 > UINTPTR_MAX - addr) return true;
+    const uintptr_t end = addr + size;
+    const uintptr_t first_chunk = addr >> kWwChunkShift;
+    const uintptr_t last_chunk = (end - 1) >> kWwChunkShift;
+    for (uintptr_t c = first_chunk;; ++c) {
+        if (ww_chunk_state_lockfree(c << kWwChunkShift) == 2) return true;
+        if (c == last_chunk) break;
+    }
+    return false;
+}
+
+bool write_watch_track_range(uintptr_t addr, uint64_t size, uint32_t cur_ep) {
+    if (!size || !write_watch_enabled()) return false;
+    if (size - 1 > UINTPTR_MAX - addr) return false;
+    const uintptr_t end = addr + size;
+    WwRegion region{};
+    bool found = false;
+    const uint32_t n = g_ww_region_count.load(std::memory_order_acquire);
+    for (uint32_t i = 0; i < n; ++i) {
+        const WwRegion& r = g_ww_regions[i];
+        if (addr >= r.base && end <= r.base + r.size) {
+            region = r;
+            found = true;
+            break;
+        }
+    }
+    if (!found) return false;
+
+    // Fast reject if any covering chunk is already blacklisted as a hot scratch pool.
+    const uintptr_t region_end = region.base + region.size;
+    const uintptr_t first_chunk = addr >> kWwChunkShift;
+    const uintptr_t last_chunk = (end - 1) >> kWwChunkShift;
+    for (uintptr_t c = first_chunk;; ++c) {
+        if (ww_chunk_state_lockfree(c << kWwChunkShift) == 2) return false;
+        if (c == last_chunk) break;
+    }
+
+    for (uintptr_t c = first_chunk;; ++c) {
+        const uintptr_t chunk_base_aligned = c << kWwChunkShift;
+        uint16_t existing_idx = UINT16_MAX;
+        const uint8_t state = ww_chunk_lookup_lockfree(chunk_base_aligned, &existing_idx);
+        if (state == 2) return false;
+        if (state == 1 && existing_idx < kMaxWwChunks) {
+            WwChunk& existing = g_ww_chunks[existing_idx];
+            if (existing.last_drained_epoch.load(std::memory_order_relaxed) != cur_ep) {
+                std::lock_guard<std::mutex> lk(g_ww_chunk_mu);
+                if (existing.blacklisted.load(std::memory_order_relaxed)) return false;
+                if (existing.last_drained_epoch.load(std::memory_order_relaxed) != cur_ep) {
+                    if (ResetWriteWatch(reinterpret_cast<void*>(existing.base), existing.size) != 0)
+                        return false;
+                    existing.last_dirty_epoch.store(cur_ep, std::memory_order_relaxed);
+                    existing.min_valid_epoch.store(cur_ep + 1, std::memory_order_relaxed);
+                    existing.last_drained_epoch.store(cur_ep, std::memory_order_relaxed);
+                }
+            }
+            if (existing.last_active_epoch.load(std::memory_order_relaxed) != cur_ep)
+                existing.last_active_epoch.store(cur_ep, std::memory_order_relaxed);
+        } else if (state == 0) {
+            std::lock_guard<std::mutex> lk(g_ww_chunk_mu);
+            const uint8_t state2 = ww_chunk_lookup_lockfree(chunk_base_aligned, &existing_idx);
+            if (state2 == 2) return false;
+            if (state2 == 0) {
+                const uint32_t count = g_ww_chunk_count.load(std::memory_order_relaxed);
+                if (count >= kMaxWwChunks) return false;
+                const uintptr_t cb = std::max(chunk_base_aligned, region.base);
+                const uintptr_t chunk_end_aligned =
+                    (chunk_base_aligned > UINTPTR_MAX - kWwChunkSize) ? region_end
+                                                                      : (chunk_base_aligned + kWwChunkSize);
+                const uintptr_t ce = std::min(chunk_end_aligned, region_end);
+                if (ce > cb) {
+                    const size_t cs = size_t(ce - cb);
+                    if (ResetWriteWatch(reinterpret_cast<void*>(cb), cs) != 0) return false;
+                    const uint32_t slot = ww_chunk_hash(c);
+                    for (uint32_t i = 0; i < kWwChunkKeySlots; ++i) {
+                        const uint32_t idx = (slot + i) & kWwChunkKeyMask;
+                        auto& key_slot = g_ww_chunk_keys[idx];
+                        if (key_slot.load(std::memory_order_relaxed) == 0) {
+                            WwChunk& dst = g_ww_chunks[count];
+                            dst.base = cb;
+                            dst.size = cs;
+                            dst.key_slot = idx;
+                            dst.hot_strikes = 0;
+                            dst.blacklisted.store(false, std::memory_order_relaxed);
+                            dst.last_dirty_epoch.store(cur_ep, std::memory_order_relaxed);
+                            dst.last_drained_epoch.store(cur_ep, std::memory_order_relaxed);
+                            dst.last_active_epoch.store(cur_ep, std::memory_order_relaxed);
+                            dst.min_valid_epoch.store(cur_ep + 1, std::memory_order_relaxed);
+                            g_ww_chunk_key_indices[idx] = uint16_t(count);
+                            g_ww_chunk_count.store(count + 1, std::memory_order_release);
+                            key_slot.store(chunk_base_aligned | kWwChunkKeyPresent, std::memory_order_release);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (c == last_chunk) break;
+    }
+    return true;
+}
+
+bool write_watch_texture_clean(uintptr_t addr, uint64_t size, uint32_t cur_ep, uint64_t frame) {
+    if (!size || !write_watch_enabled() || size - 1 > UINTPTR_MAX - addr) return false;
+    const uintptr_t end = addr + size;
+    const uint32_t tw_n = g_tex_watch_count.load(std::memory_order_acquire);
+    for (uint32_t i = 0; i < tw_n; ++i) {
+        TexWatch& w = g_tex_watches[i];
+        if (w.base == addr && w.end == end) {
+            if (w.checked_frame == frame) {
+                g_tex_watch_clean_hits.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+            if (!w.dirty.load(std::memory_order_acquire)) {
+                w.checked_frame = frame;
+                g_tex_watch_clean_hits.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+            w.dirty.store(false, std::memory_order_release);
+            w.checked_frame = UINT64_MAX;
+            g_tex_watch_dirty_misses.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+    }
+    if (tw_n >= kMaxTexWatches) return false;
+    // Find covering MEM_WRITE_WATCH region.
+    WwRegion region{};
+    bool found = false;
+    const uint32_t rn = g_ww_region_count.load(std::memory_order_acquire);
+    for (uint32_t i = 0; i < rn; ++i) {
+        const WwRegion& r = g_ww_regions[i];
+        if (addr >= r.base && end <= r.base + r.size) {
+            region = r;
+            found = true;
+            break;
+        }
+    }
+    if (!found) return false;
+
+    const uintptr_t region_end = region.base + region.size;
+    const uintptr_t first_chunk = addr >> kWwChunkShift;
+    const uintptr_t last_chunk = (end - 1) >> kWwChunkShift;
+    {
+        std::lock_guard<std::mutex> lk(g_ww_chunk_mu);
+        for (uintptr_t c = first_chunk;; ++c) {
+            const uintptr_t chunk_base_aligned = c << kWwChunkShift;
+            uint16_t idx = UINT16_MAX;
+            const uint8_t state = ww_chunk_lookup_lockfree(chunk_base_aligned, &idx);
+            if (state == 1 && idx < kMaxWwChunks) {
+                WwChunk& existing = g_ww_chunks[idx];
+                existing.tex_watched.store(true, std::memory_order_release);
+                existing.last_active_epoch.store(cur_ep, std::memory_order_relaxed);
+            } else if (state == 2 && idx < kMaxWwChunks) {
+                WwChunk& existing = g_ww_chunks[idx];
+                if (!existing.tex_watched.load(std::memory_order_relaxed)) {
+                    if (ResetWriteWatch(reinterpret_cast<void*>(existing.base), existing.size) != 0) return false;
+                    existing.tex_watched.store(true, std::memory_order_release);
+                }
+            } else if (state == 0) {
+                const uint32_t count = g_ww_chunk_count.load(std::memory_order_relaxed);
+                if (count >= kMaxWwChunks) return false;
+                const uintptr_t cb = std::max(chunk_base_aligned, region.base);
+                const uintptr_t chunk_end_aligned =
+                    (chunk_base_aligned > UINTPTR_MAX - kWwChunkSize) ? region_end
+                                                                      : (chunk_base_aligned + kWwChunkSize);
+                const uintptr_t ce = std::min(chunk_end_aligned, region_end);
+                if (ce > cb) {
+                    const size_t cs = size_t(ce - cb);
+                    if (ResetWriteWatch(reinterpret_cast<void*>(cb), cs) != 0) return false;
+                    const uint32_t slot = ww_chunk_hash(c);
+                    for (uint32_t i = 0; i < kWwChunkKeySlots; ++i) {
+                        const uint32_t pos = (slot + i) & kWwChunkKeyMask;
+                        auto& key_slot = g_ww_chunk_keys[pos];
+                        if (key_slot.load(std::memory_order_relaxed) == 0) {
+                            WwChunk& dst = g_ww_chunks[count];
+                            dst.base = cb;
+                            dst.size = cs;
+                            dst.key_slot = pos;
+                            dst.hot_strikes = 0;
+                            dst.blacklisted.store(false, std::memory_order_relaxed);
+                            dst.tex_watched.store(true, std::memory_order_release);
+                            dst.last_dirty_epoch.store(cur_ep, std::memory_order_relaxed);
+                            dst.last_drained_epoch.store(cur_ep, std::memory_order_relaxed);
+                            dst.last_active_epoch.store(cur_ep, std::memory_order_relaxed);
+                            dst.min_valid_epoch.store(cur_ep + 1, std::memory_order_relaxed);
+                            g_ww_chunk_key_indices[pos] = uint16_t(count);
+                            g_ww_chunk_count.store(count + 1, std::memory_order_release);
+                            key_slot.store(chunk_base_aligned | kWwChunkKeyPresent, std::memory_order_release);
+                            break;
+                        }
+                    }
+                }
+            }
+            if (c == last_chunk) break;
+        }
+        const uint32_t cur_tw = g_tex_watch_count.load(std::memory_order_relaxed);
+        if (cur_tw < kMaxTexWatches) {
+            TexWatch& dst = g_tex_watches[cur_tw];
+            dst.base = addr;
+            dst.end = end;
+            dst.dirty.store(false, std::memory_order_release);
+            dst.checked_frame = UINT64_MAX;
+            g_tex_watch_count.store(cur_tw + 1, std::memory_order_release);
+        }
+    }
+    return false;  // initial registration: let caller run baseline content hash once
+}
+
+void write_watch_tex_stats(uint32_t* count, uint64_t* clean_hits, uint64_t* dirty_misses) {
+    if (count) *count = g_tex_watch_count.load(std::memory_order_relaxed);
+    if (clean_hits) *clean_hits = g_tex_watch_clean_hits.load(std::memory_order_relaxed);
+    if (dirty_misses) *dirty_misses = g_tex_watch_dirty_misses.load(std::memory_order_relaxed);
+}
+
+void write_watch_drain_epoch(uint32_t cur_ep, void (*on_dirty_page)(uintptr_t page_addr, void* ctx), void* ctx) {
+    if (!write_watch_enabled() || !on_dirty_page) return;
+    const uint32_t n = g_ww_chunk_count.load(std::memory_order_acquire);
+    if (!n) return;
+    const uint32_t tw_n = g_tex_watch_count.load(std::memory_order_acquire);
+    void* addrs[512];  // 2 MiB chunk has at most 512 4 KiB pages
+    for (uint32_t i = 0; i < n; ++i) {
+        WwChunk& c = g_ww_chunks[i];
+        const bool blk = c.blacklisted.load(std::memory_order_relaxed);
+        const bool tw = c.tex_watched.load(std::memory_order_relaxed);
+        if (blk && !tw) continue;
+        const uint32_t active_ep = c.last_active_epoch.load(std::memory_order_relaxed);
+        if (!tw && cur_ep > active_ep + 8) {
+            g_ww_syscalls_skipped.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        ULONG_PTR count = 512;
+        DWORD granularity = 0;
+        const UINT ret = GetWriteWatch(WRITE_WATCH_FLAG_RESET,
+                                       reinterpret_cast<void*>(c.base), c.size,
+                                       addrs, &count, &granularity);
+        if (ret != 0) continue;
+        if (!blk) {
+            if (count >= 16) {
+                if (++c.hot_strikes >= 4) {
+                    c.blacklisted.store(true, std::memory_order_release);
+                    g_ww_chunk_keys[c.key_slot].fetch_or(kWwChunkKeyBlacklisted, std::memory_order_release);
+                    g_ww_blacklisted_chunks.fetch_add(1, std::memory_order_relaxed);
+                }
+            } else {
+                c.hot_strikes = 0;
+            }
+            if (count > 0) {
+                if (c.last_dirty_epoch.load(std::memory_order_relaxed) < cur_ep)
+                    c.last_dirty_epoch.store(cur_ep, std::memory_order_relaxed);
+                for (ULONG_PTR k = 0; k < count; ++k) {
+                    on_dirty_page(reinterpret_cast<uintptr_t>(addrs[k]), ctx);
+                }
+            }
+            c.last_drained_epoch.store(cur_ep, std::memory_order_relaxed);
+        }
+        if (count > 0 && tw && tw_n > 0) {
+            const uintptr_t c_end = c.base + c.size;
+            for (uint32_t wi = 0; wi < tw_n; ++wi) {
+                TexWatch& w = g_tex_watches[wi];
+                if (c.base >= w.end || c_end <= w.base) continue;
+                if (w.dirty.load(std::memory_order_relaxed)) continue;
+                for (ULONG_PTR k = 0; k < count; ++k) {
+                    const uintptr_t pg = reinterpret_cast<uintptr_t>(addrs[k]);
+                    if (pg >= w.base && pg < w.end) {
+                        w.dirty.store(true, std::memory_order_release);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
 bool reserve(uint64_t addr, uint64_t size) {
-    void* p = VirtualAlloc(reinterpret_cast<void*>(addr), size, MEM_RESERVE, PAGE_NOACCESS);
+    void* p = nullptr;
+    if (write_watch_enabled()) {
+        p = VirtualAlloc(reinterpret_cast<void*>(addr), size, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_NOACCESS);
+        if (p) {
+            register_ww_region(p, size);
+            return true;
+        }
+    }
+    p = VirtualAlloc(reinterpret_cast<void*>(addr), size, MEM_RESERVE, PAGE_NOACCESS);
     if (!p) {
         nx::log("win: reserve %llx..%llx (%llu MB) failed: error %lu", (unsigned long long)addr,
                 (unsigned long long)(addr + size), (unsigned long long)(size >> 20), GetLastError());
@@ -74,6 +561,13 @@ bool commit(uint64_t addr, uint64_t size) {
         // commits module memory without a preceding reserve (platform_linux.cpp's comment), and MEM_COMMIT alone
         // then fails with ERROR_INVALID_ADDRESS (487). Reserve and commit in one step, as MAP_FIXED does there.
         DWORD first = GetLastError();
+        if (write_watch_enabled()) {
+            p = VirtualAlloc(reinterpret_cast<void*>(a), e - a, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
+            if (p) {
+                register_ww_region(p, e - a);
+                return true;
+            }
+        }
         p = VirtualAlloc(reinterpret_cast<void*>(a), e - a, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         if (p) return true;
         MEMORYSTATUSEX ms{sizeof(ms)};
@@ -109,7 +603,7 @@ void start_thread(ThreadFn fn, void* arg, size_t stack_size) {
 }
 
 void exit_thread() { ExitThread(0); }
-void exit_process(int code) { ExitProcess(UINT(code)); }
+void exit_process(int code) { nx::discord_presence::stop(); ExitProcess(UINT(code)); }
 void sleep_ns(int64_t ns) { std::this_thread::sleep_for(std::chrono::nanoseconds(ns)); }
 void yield() { SwitchToThread(); }
 void set_thread_name(const char* name) {
@@ -211,7 +705,13 @@ void log_line(const char* line) {  // atomic per line: the game's threads and th
     {
         std::lock_guard lk(m);
         std::fprintf(stderr, "%s\n", line);
-        std::fflush(stderr);
+        static uint32_t s_log_n = 0;
+        const bool urgent = line && (std::strstr(line, "FATAL") || std::strstr(line, "CRASH") ||
+                                     std::strstr(line, "ERROR") || std::strstr(line, "ShowError") ||
+                                     std::strstr(line, "TIME UP"));
+        if ((++s_log_n & 63u) == 0u || urgent) {
+            std::fflush(stderr);
+        }
         g_log_pos += std::strlen(line) + 1;
     }
     const uint64_t dt = plat::monotonic_ns() - t0;
@@ -267,14 +767,15 @@ struct FpsCounters {
     }
 };
 static FpsCounters g_fps_counters;
-void fps_presented(uint64_t now) { g_fps_counters.presented(now); }
+void fps_presented(uint64_t now) { g_fps_counters.presented(now); nx::discord_presence::presented(); }
 
 static constexpr UINT_PTR kFpsTimer = 0x535032;
 static HWND g_fps_window = nullptr;
 static HFONT g_fps_font = nullptr;
 static UINT g_fps_dpi = 0;
 static bool g_fps_enabled = true;
-static wchar_t g_fps_text[384] = L"FPS: --\nFrame: -- ms";
+static wchar_t g_fps_text[1024] = L"FPS: -- | -- ms";
+static bool g_versus_recon_visible = false;
 
 static void fps_overlay_position() {
     if (!g_fps_window) return;
@@ -293,28 +794,10 @@ static void fps_overlay_position() {
     }
     POINT point{MulDiv(8, dpi, 96), MulDiv(8, dpi, 96)};
     ClientToScreen(g_window, &point);
-    SetWindowPos(g_fps_window, HWND_TOP, point.x, point.y, MulDiv(480, dpi, 96), MulDiv(130, dpi, 96),
+    SetWindowPos(g_fps_window, HWND_TOP, point.x, point.y,
+                 MulDiv(g_versus_recon_visible ? 360 : 300, dpi, 96),
+                 MulDiv(g_versus_recon_visible ? 58 : 36, dpi, 96),
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
-}
-
-double memory_limit_gb(const char* env); // memguard_win.cpp: same limit parsing as the safety guard
-double memory_free_floor_gb(const char* env);
-static void fps_overlay_memory() {
-    // The existing window timer refreshes at4Hz, independent of Vulkan presents.
-    // Query only aggregate counters on this UI thread, never scan address space.
-    static const double limit = memory_limit_gb(std::getenv("NX_MEM_LIMIT_GB"));
-    static const double floor = memory_free_floor_gb(std::getenv("NX_MIN_FREE_GB"));
-    PROCESS_MEMORY_COUNTERS_EX memory{};
-    memory.cb = sizeof memory;
-    MEMORYSTATUSEX system{sizeof system};
-    wchar_t usage[32] = L"--", free[32] = L"--";
-    if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof memory))
-        std::swprintf(usage, std::size(usage), L"%.2f", double(memory.PrivateUsage) / double(1ull << 30));
-    if (GlobalMemoryStatusEx(&system))
-        std::swprintf(free, std::size(free), L"%.2f", double(system.ullAvailPhys) / double(1ull << 30));
-    const size_t used = std::wcslen(g_fps_text);
-    std::swprintf(g_fps_text + used, std::size(g_fps_text) - used,
-        L"\nRAM private: %ls / %.1f GiB\nSystem free: %ls GiB | floor %.1f", usage, limit, free, floor);
 }
 
 static void fps_overlay_tick() {
@@ -324,21 +807,26 @@ static void fps_overlay_tick() {
     const uint64_t last = g_fps_counters.last_ns.load(std::memory_order_relaxed);
     uint64_t peak = g_fps_counters.peak_ns.exchange(0, std::memory_order_relaxed);
     if (last && now >= last) peak = std::max(peak, now - last); // A stall is visible before the next present.
-    if (!previous_ns) std::wcscpy(g_fps_text, L"FPS: --\nFrame: -- ms");
+    if (!previous_ns) std::wcscpy(g_fps_text, L"FPS: -- | -- ms");
     if (previous_ns && now > previous_ns) {
         const uint64_t count = frames - previous_frames;
         const double fps = double(count) * 1e9 / double(now - previous_ns);
-        if (count)
-            std::swprintf(g_fps_text, sizeof g_fps_text / sizeof *g_fps_text,
-                          L"%.1f FPS\n%.1f ms | peak %.1f ms", fps,
-                          double(now - previous_ns) / double(count) / 1e6, double(peak) / 1e6);
-        else
-            std::swprintf(g_fps_text, sizeof g_fps_text / sizeof *g_fps_text,
-                          L"0.0 FPS\nFrame stalled | %.0f ms", double(peak) / 1e6);
+        if (count) {
+            const char* fg_env = std::getenv("NX_FRAME_GEN");
+            const bool fg_on = fg_env && fg_env[0] == '1';
+            std::swprintf(g_fps_text, std::size(g_fps_text),
+                          fg_on ? L"%.1f FPS (FSR3 FG) | %.1f ms" : L"%.1f FPS | %.1f ms",
+                          fps, double(now - previous_ns) / double(count) / 1e6);
+        } else
+            std::swprintf(g_fps_text, std::size(g_fps_text),
+                          L"0.0 FPS | stalled %.0f ms", double(peak) / 1e6);
     }
-    const size_t used = std::wcslen(g_fps_text);
-    nx::nvn::format_shader_progress(g_fps_text + used, std::size(g_fps_text) - used, nx::nvn::shader_compile_stats());
-    fps_overlay_memory();
+    char vr_line[320]{};
+    g_versus_recon_visible = nx::versus_recon_hud_line(vr_line, std::size(vr_line));
+    if (g_versus_recon_visible) {
+        const size_t used = std::wcslen(g_fps_text);
+        std::swprintf(g_fps_text + used, std::size(g_fps_text) - used, L"\n%hs", vr_line);
+    }
     previous_ns = now, previous_frames = frames;
     fps_overlay_position();
     if (g_fps_window && IsWindowVisible(g_fps_window)) InvalidateRect(g_fps_window, nullptr, FALSE);
@@ -395,6 +883,7 @@ MouseCursorClip g_mouse_clip;
 std::atomic<int32_t> g_mouse_dx{0}, g_mouse_dy{0};
 POINT g_mouse_last{};
 bool g_mouse_have_last = false;
+static bool g_raw_input_ok = false;
 
 static bool mouse_on() {
     static const bool on = [] {
@@ -422,8 +911,8 @@ static bool mouse_gyro_on() {
 static double& mouse_gyro_sens() {
     static double value = [] {
         const char* e=std::getenv("NX_MOUSE_GYRO_SENS");
-        double v=e ? std::atof(e) : 0.03; // degrees per pixel
-        return std::isfinite(v) && v>0 && v<=10 ? v : 0.03;
+        double v=e ? std::atof(e) : 0.09; // degrees per pixel (exact 1/4000 rev/count)
+        return std::isfinite(v) && v>0 && v<=10 ? v : 0.09;
     }();
     return value;
 }
@@ -478,7 +967,7 @@ static void mouse_set_capture(bool on) {
     if (on) {
         ShowCursor(FALSE);
         g_mouse_have_last = false;
-        if (g_window) mouse_recenter(g_window);
+        if (!g_raw_input_ok && g_window) mouse_recenter(g_window);
     } else {
         ShowCursor(TRUE);
     }
@@ -625,13 +1114,20 @@ void read_pad(PadState& p) {
     // range so a fast flick cannot wrap or overflow; there is no spring-back, so the camera keeps the position the
     // player left it at (which is how a mouse should behave).
     if (mouse_on() && !mouse_gyro_on() && g_mouse_capture.load(std::memory_order_relaxed)) {
+        static double s_rem_x = 0.0, s_rem_y = 0.0;
         const int32_t dx = g_mouse_dx.exchange(0, std::memory_order_relaxed);
         const int32_t dy = g_mouse_dy.exchange(0, std::memory_order_relaxed);
-        if (dx || dy) {
-            const double k = mouse_sens() * 128.0;  // 128 counts per mouse count at sensitivity 1
-            auto cl = [](double v) { return int32_t(std::max(-double(kStickMax), std::min(double(kStickMax), v))); };
-            p.rx = cl(dx * k);
-            p.ry = cl(-dy * k);  // screen down is stick down
+        const double k = mouse_sens() * 128.0;  // 128 counts per mouse count at sensitivity 1
+        const double tot_x = s_rem_x + double(dx) * k;
+        const double tot_y = s_rem_y + double(-dy) * k;  // screen down is stick down
+        const double mx = double(kStickMax);
+        const double out_x = std::clamp(tot_x, -mx, mx);
+        const double out_y = std::clamp(tot_y, -mx, mx);
+        s_rem_x = tot_x - out_x;
+        s_rem_y = tot_y - out_y;
+        if (out_x != 0.0 || out_y != 0.0) {
+            p.rx = int32_t(out_x);
+            p.ry = int32_t(out_y);
         }
     }
     input_script(p);  // NX_INPUT_SCRIPT (input_script.cpp): unattended runs
@@ -640,6 +1136,7 @@ void read_pad(PadState& p) {
 static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM w, LPARAM l) {
     switch (msg) {
         case WM_CLOSE:
+            nx::discord_presence::stop();
             g_mouse_auto.closing=true;mouse_refresh_capture();
             if (g_fps_window) ShowWindow(g_fps_window, SW_HIDE);
             nx::nvn::save_pipeline_cache_on_exit();
@@ -654,7 +1151,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         case WM_MOVE: case WM_SIZE: case WM_DPICHANGED:
             if (g_mouse_capture.load()) {
                 if (!g_mouse_clip.update(h)) mouse_set_capture(false);
-                else mouse_recenter(h);
+                else if (!g_raw_input_ok) mouse_recenter(h);
             }
             fps_overlay_position();
             break;
@@ -692,6 +1189,43 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM w, LPARAM l) {
                 fps_overlay_tick();
                 return 0;
             }
+            if (w == VK_F8 && !(l & (LPARAM(1) << 30)) && nx::dev_stage_jump_enabled()) {
+                const bool was_captured = g_mouse_capture.load();
+                if (was_captured) mouse_set_capture(false);
+                HMENU root_menu = CreatePopupMenu();
+                if (root_menu) {
+                    const char* cur_group = nullptr;
+                    HMENU sub = nullptr;
+                    for (size_t i = 0; i < nx::kDevStages.size(); ++i) {
+                        const auto& st = nx::kDevStages[i];
+                        if (!cur_group || std::strcmp(cur_group, st.group) != 0) {
+                            cur_group = st.group;
+                            sub = CreatePopupMenu();
+                            AppendMenuA(root_menu, MF_POPUP, reinterpret_cast<UINT_PTR>(sub), cur_group);
+                        }
+                        AppendMenuA(sub, MF_STRING, UINT_PTR(5000 + i), st.label);
+                    }
+                    RECT cr{};
+                    GetClientRect(h, &cr);
+                    POINT pt{(cr.left + cr.right) / 2, (cr.top + cr.bottom) / 3};
+                    ClientToScreen(h, &pt);
+                    UINT cmd = TrackPopupMenu(root_menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
+                                              pt.x, pt.y, 0, h, nullptr);
+                    DestroyMenu(root_menu);
+                    if (cmd >= 5000 && cmd < 5000 + nx::kDevStages.size()) {
+                        nx::dev_stage_jump_request(int(cmd - 5000));
+                    }
+                }
+                if (was_captured) mouse_set_capture(true);
+                return 0;
+            }
+            if (w == VK_F9 && !(l & (LPARAM(1) << 30))) {
+                if (nx::versus_recon_is_walkthrough()) {
+                    nx::versus_recon_reset_match();
+                    fps_overlay_tick();
+                    return 0;
+                }
+            }
             if (w == VK_F11) toggle_fullscreen(h);
             break;
         case WM_SYSKEYDOWN:
@@ -706,10 +1240,32 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         case WM_RBUTTONDOWN: case WM_RBUTTONUP:
             if(nx::display::settings().panel_open.load())return 0;
             break;
+        case WM_INPUT: {
+            if (g_mouse_capture.load(std::memory_order_relaxed)) {
+                if (GetForegroundWindow() != h) {
+                    mouse_refresh_capture();
+                } else {
+                    RAWINPUT raw{};
+                    UINT size = sizeof(raw);
+                    if (GetRawInputData(reinterpret_cast<HRAWINPUT>(l), RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER)) != UINT(-1) &&
+                        raw.header.dwType == RIM_TYPEMOUSE &&
+                        !(raw.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) {
+                        const int32_t dx = raw.data.mouse.lLastX;
+                        const int32_t dy = raw.data.mouse.lLastY;
+                        if (dx || dy) {
+                            mouse_motion(dx, dy);
+                            g_mouse_dx.fetch_add(dx, std::memory_order_relaxed);
+                            g_mouse_dy.fetch_add(dy, std::memory_order_relaxed);
+                        }
+                    }
+                }
+            }
+            break;
+        }
         case WM_MOUSEMOVE:
             if (g_mouse_capture.load() && GetForegroundWindow() != h)
                 mouse_refresh_capture();
-            if (g_mouse_capture.load()) {
+            if (!g_raw_input_ok && g_mouse_capture.load()) {
                 POINT c{};
                 GetCursorPos(&c);
                 if (g_mouse_have_last) {
@@ -771,6 +1327,15 @@ static void window_thread(std::atomic<bool>* ready) {
     const DWORD style = headless() ? (kWindowed & ~WS_VISIBLE) : kWindowed;
     g_window = CreateWindowW(wc.lpszClassName, (widen(nx::game::kInfo.title) + L" (Switch recomp)  -  F11: fullscreen").c_str(), style,
                              std::max(0, x), std::max(0, y), w, h, nullptr, nullptr, wc.hInstance, nullptr);
+    if (g_window) {
+        RAWINPUTDEVICE rid{};
+        rid.usUsagePage = 0x01; // HID_USAGE_PAGE_GENERIC
+        rid.usUsage = 0x02;     // HID_USAGE_GENERIC_MOUSE
+        rid.dwFlags = 0;
+        rid.hwndTarget = g_window;
+        g_raw_input_ok = RegisterRawInputDevices(&rid, 1, sizeof(rid)) != FALSE;
+        log("input: win32 raw mouse input %s", g_raw_input_ok ? "registered" : "unavailable (WM_MOUSEMOVE fallback)");
+    }
     if (const char* f = std::getenv("NX_FULLSCREEN"); f && *f == '1' && !headless()) toggle_fullscreen(g_window);
     if (!headless()) SetForegroundWindow(g_window);
     fps_overlay_create(g_window);
@@ -1089,6 +1654,12 @@ int main(int argc, char** argv) {
         if (argc != 1) {
             nx::log("usage: sp2-v552.exe [--compile-shaders-only | --prepare-known-pipelines]");
             return 1;
+        }
+        if(const char* warm=std::getenv("NX_PIPELINE_RESIDENT_WARMUP");warm&&!std::strcmp(warm,"1")){
+            // Cancellation must not silently boot the guest. Device, layouts and
+            // live pipelines stay in this process when preparation succeeds.
+            const int result=nx::nvn::prepare_known_pipelines_ui(true);
+            if(result)return result;
         }
         nx::boot();
     } catch (const nx::LongJmp& j) {

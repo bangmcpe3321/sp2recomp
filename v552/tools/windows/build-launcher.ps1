@@ -17,6 +17,7 @@ foreach ($reference in $references) { $arguments += "/reference:$frameworkDirect
 foreach ($reference in @('WindowsBase.dll', 'PresentationCore.dll', 'PresentationFramework.dll')) { $arguments += "/reference:$frameworkDirectory/WPF/$reference" }
 $arguments += @((Join-Path $sourceDirectory 'Launcher.cs'), (Join-Path $sourceDirectory 'LauncherTests.cs'), (Join-Path $sourceDirectory 'InputOptions.cs'), (Join-Path $sourceDirectory 'Development.cs'), (Join-Path $sourceDirectory 'Preparation.cs'), (Join-Path $sourceDirectory 'LaunchProgress.cs'), (Join-Path $sourceDirectory 'Hactool.cs'), (Join-Path $sourceDirectory 'HactoolPage.cs'), (Join-Path $sourceDirectory 'RecompLauncher.cs'), (Join-Path $sourceDirectory 'Nup.cs'), (Join-Path $sourceDirectory 'Nso.cs'))
 $arguments += Join-Path $sourceDirectory 'ShaderCachePack.cs'
+$arguments += Join-Path $sourceDirectory 'PipelinePreparation.cs'
 $arguments+=$compatibility
 try {
     & $compiler @arguments

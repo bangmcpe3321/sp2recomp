@@ -15,6 +15,7 @@
 #include <map>
 #include <string>
 #include <vector>
+#include "reflection_scene_capture.h"
 
 #include "nvn_vk.h"
 #include "nvn_draw_state.h"
@@ -89,10 +90,10 @@ bool make_scratch(Scratch& s, uint32_t w, uint32_t h) {
 }
 
 void write_ppm(const Scratch& s, uint32_t w, uint32_t h, uint64_t frame, uint64_t texture,
-               const std::string& named = std::string()) {
+               const std::string& named = std::string(), const std::string& directory = std::string()) {
     void* p = nullptr;
     if (p_vkMapMemory(vk_device(), s.buffer_memory, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS) return;
-    std::string dir = plat::data_root() + "/frames";
+    std::string dir = directory.empty()?plat::data_root() + "/frames":directory;
     plat::make_dirs(dir);
     char name[64];
     std::snprintf(name, sizeof name, "/%05llu_%llx.ppm", (unsigned long long)frame, (unsigned long long)texture);
@@ -327,9 +328,12 @@ bool frame_dump_record(VkCommandBuffer cb, GpuImage& img, int slot) {
 }
 
 void frame_dump_write(const GpuImage& img, uint64_t frame, int slot, const char* suffix) {
+    frame_dump_write_to(img,frame,slot,suffix,nullptr);
+}
+void frame_dump_write_to(const GpuImage& img, uint64_t frame, int slot, const char* suffix, const char* directory) {
     void* p = nullptr;
     if (p_vkMapMemory(vk_device(), g_readback[slot & 1].memory, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS) return;
-    std::string dir = plat::data_root() + "/frames";
+    std::string dir = directory?directory:plat::data_root() + "/frames";
     plat::make_dirs(dir);
     char name[96];
     std::snprintf(name, sizeof name, "/%05llu%s.ppm", (unsigned long long)frame, suffix ? suffix : "");
@@ -432,6 +436,7 @@ struct Snap {
     uint64_t draw = 0;
     uint32_t raw_format = 0;  // NX_SNAP_RAW: the texels as stored (4-byte formats), written as .raw
     std::string name;         // NX_SNAP_PASSES: a file name of its own (a depth copy)
+    std::string directory;    // Explicit private RT diagnostic output; never game content.
 };
 std::vector<Snap> g_snaps;
 
@@ -543,12 +548,17 @@ bool debug_snap_pass_wanted(uint64_t frame, uint64_t k, uint64_t colour, bool at
     return true;
 }
 
-static void debug_snapshot_impl(VkCommandBuffer cb, GpuImage& img, uint64_t draw, const std::string& name);void debug_snapshot(VkCommandBuffer cb, GpuImage& img, uint64_t draw) { debug_snapshot_impl(cb, img, draw, std::string()); }
+static void debug_snapshot_impl(VkCommandBuffer cb, GpuImage& img, uint64_t draw, const std::string& name,const std::string& directory=std::string());void debug_snapshot(VkCommandBuffer cb, GpuImage& img, uint64_t draw) { debug_snapshot_impl(cb, img, draw, std::string()); }
 void debug_snapshot(VkCommandBuffer cb, GpuImage& img, uint64_t draw, const std::string& name) { debug_snapshot_impl(cb, img, draw, name); }
-static void debug_snapshot_impl(VkCommandBuffer cb, GpuImage& img, uint64_t draw, const std::string& name) {
+bool debug_snapshot_to(VkCommandBuffer cb,GpuImage& img,uint64_t draw,const std::string& directory,const std::string& name){
+    if(directory.empty()||name.empty()||name[0]!='/'||name.find("..")!=std::string::npos||name.find('/',1)!=std::string::npos||name.find('\\')!=std::string::npos)return false;
+    auto before=g_snaps.size();debug_snapshot_impl(cb,img,draw,name,directory);return g_snaps.size()>before;
+}
+static void debug_snapshot_impl(VkCommandBuffer cb, GpuImage& img, uint64_t draw, const std::string& name,const std::string& directory) {
     if (!img.image || !(img.aspect & VK_IMAGE_ASPECT_COLOR_BIT)) return;
     Snap snap;
     snap.w = img.width, snap.h = img.height, snap.draw = draw, snap.name = name;
+    snap.directory=directory;
     // NX_SNAP_CROP=x,y,w,h (fractions of the image): only that part (8 MB per whole 1080p snapshot otherwise).
     static float crop[4] = {0, 0, 1, 1};
     static const bool cropped = [] {
@@ -556,7 +566,7 @@ static void debug_snapshot_impl(VkCommandBuffer cb, GpuImage& img, uint64_t draw
         return e && std::sscanf(e, "%f,%f,%f,%f", &crop[0], &crop[1], &crop[2], &crop[3]) == 4;
     }();
     int32_t x0 = 0, y0 = 0;
-    if (cropped) {
+    if (cropped&&directory.empty()) {
         x0 = int32_t(crop[0] * img.width), y0 = int32_t(crop[1] * img.height);
         snap.w = std::max(1u, std::min(uint32_t(crop[2] * img.width), img.width - uint32_t(x0)));
         snap.h = std::max(1u, std::min(uint32_t(crop[3] * img.height), img.height - uint32_t(y0)));
@@ -570,7 +580,7 @@ static void debug_snapshot_impl(VkCommandBuffer cb, GpuImage& img, uint64_t draw
     // NX_SNAP_RAW=1: 4-byte formats (R32F depth copies, RG16F, ...) as stored, to frames/00000_<draw>.raw (u32 width,
     // height, VkFormat, then the texels): an RGBA8 blit rounds small floats to 0..2.
     static const bool raw = std::getenv("NX_SNAP_RAW") != nullptr;
-    if (raw && (img.format == VK_FORMAT_R32_SFLOAT || img.format == VK_FORMAT_R16G16_SFLOAT ||
+    if (raw && directory.empty() && (img.format == VK_FORMAT_R32_SFLOAT || img.format == VK_FORMAT_R16G16_SFLOAT ||
                 img.format == VK_FORMAT_R32_UINT || img.format == VK_FORMAT_R8G8B8A8_UNORM)) {
         VkBufferImageCopy r{};
         r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -603,9 +613,15 @@ static void debug_snapshot_impl(VkCommandBuffer cb, GpuImage& img, uint64_t draw
     g_snaps.push_back(snap);
 }
 
-bool debug_snapshots_pending() { return !g_snaps.empty(); }
+bool debug_snapshots_pending() { return !g_snaps.empty()||reflection_scene_capture_images_pending(); }
+void debug_snapshots_discard() {
+    reflection_scene_capture_images_discard();
+    for(auto& snap:g_snaps)snap.s.destroy(vk_device());
+    g_snaps.clear();
+}
 
 void debug_snapshots_write() {  // after the submit's fence
+    reflection_scene_capture_images_write();
     for (Snap& snap : g_snaps) {
         void* p = nullptr;
         if (snap.raw_format && !snap.name.empty()) {
@@ -639,7 +655,7 @@ void debug_snapshots_write() {  // after the submit's fence
             }
             p_vkUnmapMemory(vk_device(), snap.s.buffer_memory);
         } else if (!snap.raw_format) {
-            write_ppm(snap.s, snap.w, snap.h, 0, snap.draw, snap.name);  // frames/00000_<draw in hex>.ppm
+            write_ppm(snap.s, snap.w, snap.h, 0, snap.draw, snap.name,snap.directory);  // frames/00000_<draw in hex>.ppm
         }
         snap.s.destroy(vk_device());
     }

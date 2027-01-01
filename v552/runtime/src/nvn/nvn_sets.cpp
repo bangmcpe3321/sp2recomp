@@ -6,6 +6,9 @@
 #include "parallel_upload_prepare.h"
 #include "upload_cache_epoch.h"
 #include "command_snapshot_cache.h"
+#include "nvn_alpha_test.h"
+#include "live_reflections.h"
+#include "reflection_scene_capture.h"
 // The descriptor sets of a draw or dispatch (split from nvn_draw.cpp): the textures its bindings name, resolved once
 // per draw (gather_textures), the sets built from the bound state (build_sets) and bound (bind_sets), and the draw's
 // shared inputs. The replay's CPU shortcuts of docs/nvn/PERF-PLAN.md live here and in nvn_draw.cpp; NX_DRAW_SLOW
@@ -23,12 +26,26 @@
 
 #include <nx/runtime.h>  // NX_LIGHT_PROBE (nx::g_frame, log)
 #include "nvn_draw_state.h"
+#include "handle_invalidation.h"
+
+namespace nx::nvn {
+GpuImage* image_of_known(uint64_t guest, Texture* t);
+bool sampled_ready_image_known(uint64_t texture, Texture* t, GpuImage*& image);
+uint64_t pool_struct_epoch();
+Upload writeback_upload_alloc(uint64_t size, uint64_t align);
+void touch_descriptor_image(GpuImage* img, uint64_t frame);
+}  // namespace nx::nvn
 
 namespace nx::nvn::replay {
 
 using namespace nx::vk;
 
 DrawTextures g_textures;
+static const TexBindings* g_tex_bindings_ptr = nullptr;
+
+const TexBindings& current_tex_bindings() {
+    return g_tex_bindings_ptr ? *g_tex_bindings_ptr : g_textures.bindings;
+}
 
 bool draw_slow(uint32_t what) {
     static const uint32_t mask = [] {
@@ -187,74 +204,203 @@ namespace {
 // What a handle resolves to, once per submit (docs/nvn/PERF-PLAN.md step 4). The replay's mark (nvn_incarnation.cpp,
 // DEBUG.md #55-#57) makes (texture pool, sampler pool, handle) -> (texture, its object, view) constant within a
 // submit: every lookup answers as of the mark, and what the mark resolves to is freed only by drain_objects, between
-// replays. Sampler slots have no such history; one registered again during a replay keeps its first value here. The
-// image's state is not cached (sampled_ready and sampled_view run for every draw). Open addressing, no removal;
-// emptied by bumping the generation.
-struct HandleSlot {
+// replays. Sampler slots have no such history; one registered again during a replay keeps its first value here.
+// Resolved image/view/layout is cached per slot with an epoch invalidated on layout transitions, view drops,
+// uploads, texel writes, atlas dirties, render passes, and submit resets (NX_TEX_RESOLVE_CACHE=0 disables).
+struct HandleSlotKey {
     uint64_t generation = 0;  // g_handle_generation when filled
-    uint64_t handle = 0, texture_pool = 0, sampler_pool = 0;  // the key (handle: its 32 bits)
+    uint64_t handle = 0;      // the key (handle: its 32 bits; UINT64_MAX = tombstone)
+    uint64_t texture_pool = 0;
+    uint64_t sampler_pool = 0;
     uint64_t texture = 0;       // as lookup_handle gives it
     Texture* object = nullptr;  // get<Texture>(texture)
+};
+static_assert(sizeof(HandleSlotKey) == 48, "HandleSlotKey must be 48 bytes");
+struct HandleSlotData {
     bool has_sampler = false;
     SamplerInfo sampler;
     ViewInfo view;
     VkSampler vk_sampler[2] = {};  // sampler_for(sampler, shadow), once a binding asked
+    uint64_t resolved_epoch = 0;
+    uint64_t resolved_frame = 0;
+    VkImageViewType resolved_type = VK_IMAGE_VIEW_TYPE_2D;
+    bool resolved_shadow = false;
+    bool resolved_ready = false;
+    bool in_resolved_list = false;
+    bool resolved_dummy = false;
+    bool resolved_uploaded = false;
+    bool resolved_rendered = false;
+    bool resolved_alpha_from_r = false;
+    GpuImage* resolved_image = nullptr;
+    VkImageView resolved_view = VK_NULL_HANDLE;
+    VkImageLayout resolved_layout = VK_IMAGE_LAYOUT_UNDEFINED;
 };
-constexpr uint32_t kHandleSlots = 2048;  // a course frame names a few hundred handles
-HandleSlot g_handle_slots[kHandleSlots];
+constexpr uint32_t kHandleSlots = 8192;  // 8192 * 48B = 384 KiB hot key array
+constexpr uint32_t kNoHandleSlot = 0xFFFFu;
+struct PreResolvedTex {
+    bool valid = false;
+    uint32_t slot = kNoHandleSlot;
+    GpuImage* image = nullptr;
+    VkImageView view = VK_NULL_HANDLE;
+    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+};
+static std::vector<PreResolvedTex> g_pre_resolved;
+uint64_t g_tex_resolve_epoch = 1;
+uint64_t g_tex_resolve_hits = 0, g_tex_resolve_misses = 0;
+static bool tex_resolve_cache_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("NX_TEX_RESOLVE_CACHE");
+        return !(e && e[0] == '0');
+    }();
+    return on && !draw_slow(kSlowHandles) && !draw_slow(kSlowScratch);
+}
+HandleSlotKey g_handle_keys[kHandleSlots];
+HandleSlotData g_handle_data[kHandleSlots];
+uint64_t g_resolved_img_bloom[4] = {};
+uint16_t g_resolved_slots[kHandleSlots] = {};
+uint32_t g_resolved_slot_count = 0;
+inline uint32_t resolved_img_bit(const GpuImage* img) {
+    const uintptr_t x = reinterpret_cast<uintptr_t>(img) >> 4;
+    return uint32_t(((x ^ (x >> 13)) * 0x9E3779B97F4A7C15ull) >> 56) & 255u;
+}
+inline void resolved_slot_register(uint32_t slot, const GpuImage* img) {
+    const uint32_t bit = resolved_img_bit(img);
+    g_resolved_img_bloom[bit >> 6] |= 1ull << (bit & 63);
+    HandleSlotData& sd = g_handle_data[slot];
+    if (!sd.in_resolved_list && g_resolved_slot_count < kHandleSlots) {
+        sd.in_resolved_list = true;
+        g_resolved_slots[g_resolved_slot_count++] = uint16_t(slot);
+    }
+}
 // Sampler bindings often keep the same handle across consecutive material draws.
 // Hints point only into the existing fixed table; their full key/generation is
 // rechecked after the replay mark. No image readiness/layout result is retained.
-HandleSlot* g_bound_handle_slots[kStages][32]={};
+uint16_t g_bound_handle_slots[kStages][32] = {};
 uint64_t g_handle_hint_hits=0;
 uint64_t g_handle_generation = 1, g_handle_mark = 0;
+uint64_t g_last_pool_struct_epoch = 0, g_last_incarnation_epoch = 0;
+uint64_t g_last_inv_seq = 0;
+uint64_t g_handle_resets_kept = 0, g_handle_resets_flushed = 0;
 uint32_t g_handle_used = 0;
 uint64_t g_handle_hits = 0, g_handle_misses = 0, g_sets_skipped = 0;
 uint64_t g_handle_uncached = 0; // misses past the fixed table fill limit, never a dropped binding
 
-void handles_reset() { g_handle_generation++, g_handle_used = 0; }
+void handles_reset() {
+    const uint64_t mark = t_replay_mark;
+    if (!mark) return;  // Wait until ReplayScope establishes t_replay_mark.
+    const uint64_t pse = nx::nvn::pool_struct_epoch();
+    const uint64_t inc = current_epoch();
+    nx::nvn::HandleInvalidation buf[1024];
+    size_t count = 0;
+    const bool ok = nx::nvn::handle_inv_drain(g_last_inv_seq, mark, buf, 1024, count);
+    if (ok && g_handle_mark != 0 && mark >= g_handle_mark && g_handle_used < (kHandleSlots * 3) / 4) {
+        if (count > 0) {
+            for (uint32_t i = 0; i < kHandleSlots; ++i) {
+                HandleSlotKey& k = g_handle_keys[i];
+                if (k.generation != g_handle_generation || k.handle == UINT64_MAX) continue;
+                bool dead = false;
+                for (size_t j = 0; j < count; ++j) {
+                    const auto& e = buf[j];
+                    switch (e.kind) {
+                        case nx::nvn::HandleInvalidation::TexSlot:
+                            dead = (k.texture_pool == e.a && (k.handle & 0xFFFFFull) == e.b);
+                            break;
+                        case nx::nvn::HandleInvalidation::SamplerSlot:
+                            dead = (k.sampler_pool == e.a && ((k.handle >> 20) & 0xFFFull) == e.b);
+                            break;
+                        case nx::nvn::HandleInvalidation::TextureObj:
+                            dead = (k.texture == e.a);
+                            break;
+                        case nx::nvn::HandleInvalidation::PoolAll:
+                            dead = (k.texture_pool == e.a || k.sampler_pool == e.a);
+                            break;
+                    }
+                    if (dead) break;
+                }
+                if (dead) {
+                    k.handle = UINT64_MAX;
+                    k.object = nullptr;
+                    HandleSlotData& d = g_handle_data[i];
+                    d.resolved_epoch = 0;
+                    d.resolved_image = nullptr;
+                    d.resolved_view = VK_NULL_HANDLE;
+                    d.resolved_ready = false;
+                }
+            }
+        }
+        g_last_pool_struct_epoch = pse;
+        g_last_incarnation_epoch = inc;
+        g_handle_mark = mark;
+        ++g_handle_resets_kept;
+        return;
+    }
+    g_last_pool_struct_epoch = pse;
+    g_last_incarnation_epoch = inc;
+    g_handle_mark = mark;
+    g_handle_generation++;
+    g_handle_used = 0;
+    std::memset(g_resolved_img_bloom, 0, sizeof g_resolved_img_bloom);
+    g_resolved_slot_count = 0;
+    ++g_tex_resolve_epoch;
+    ++g_handle_resets_flushed;
+}
 
-// The slot of `handle` in the bound pools, filled on first use; null without a replay mark (NX_TEXTURE_RACE_OLD: a
-// lookup then answers as of now) or with NX_DRAW_SLOW. Valid until the next call.
-HandleSlot* handle_slot(uint64_t handle,HandleSlot** hint=nullptr) {
+// The slot index of `handle` in the bound pools, filled on first use; kNoHandleSlot without a replay mark
+// (NX_TEXTURE_RACE_OLD: a lookup then answers as of now) or with NX_DRAW_SLOW. Valid until the next call.
+uint32_t handle_slot(uint64_t handle, uint16_t* hint = nullptr) {
     CpuReplayScope detail_scope(CpuReplayStage::HandleResolve);
     uint64_t mark = t_replay_mark;
-    if (!mark || draw_slow(kSlowHandles)) return nullptr;
+    if (!mark || draw_slow(kSlowHandles)) return kNoHandleSlot;
     // Keep the submit's already resolved snapshots when a busy frame names many
     // new handles. Clearing on saturation discarded hot answers repeatedly.
-    if (mark != g_handle_mark) handles_reset(), g_handle_mark = mark;
+    if (mark != g_handle_mark) handles_reset();
     handle &= 0xFFFFFFFFull;  // 20 bits of texture id, 12 of sampler id
     uint64_t tp = g_state.texture_pool, sp = g_state.sampler_pool;
-    if(hint&&*hint){
-        HandleSlot& s=**hint;
-        if(s.generation==g_handle_generation&&s.handle==handle&&s.texture_pool==tp&&s.sampler_pool==sp){
-            ++g_handle_hits;++g_handle_hint_hits;return &s;
+    if (hint && *hint != kNoHandleSlot) {
+        const uint32_t idx = *hint;
+        const HandleSlotKey& k = g_handle_keys[idx];
+        if (k.generation == g_handle_generation && k.handle == handle && k.texture_pool == tp && k.sampler_pool == sp) {
+            ++g_handle_hits; ++g_handle_hint_hits; return idx;
         }
     }
     uint64_t h = (handle + 1) * 0x9E3779B97F4A7C15ull ^ tp * 0xC2B2AE3D27D4EB4Full ^ sp * 0x165667B19E3779F9ull;
-    for (uint32_t k = uint32_t(h >> 40);; k++) {
-        HandleSlot& s = g_handle_slots[k & (kHandleSlots - 1)];
-        if (s.generation == g_handle_generation) {
-            if (s.handle != handle || s.texture_pool != tp || s.sampler_pool != sp) continue;
+    uint32_t first_tombstone = kNoHandleSlot;
+    for (uint32_t probe = uint32_t(h >> 40);; probe++) {
+        const uint32_t idx = probe & (kHandleSlots - 1);
+        HandleSlotKey& k = g_handle_keys[idx];
+        if (k.generation == g_handle_generation) {
+            if (k.handle == UINT64_MAX) {
+                if (first_tombstone == kNoHandleSlot) first_tombstone = idx;
+                continue;
+            }
+            if (k.handle != handle || k.texture_pool != tp || k.sampler_pool != sp) continue;
             g_handle_hits++;
-            if(hint)*hint=&s;
-            return &s;
+            if (hint) *hint = uint16_t(idx);
+            return idx;
         }
-        // Retain at least one quarter of the existing table as empty probe
-        // terminators. An uncached new key uses the caller's original live
-        // resolution path; existing keys still keep their first snapshot.
-        if (g_handle_used >= kHandleSlots * 3 / 4) {
-            ++g_handle_uncached;
-            if(hint)*hint=nullptr;
-            return nullptr;
+        uint32_t dst = first_tombstone;
+        if (dst == kNoHandleSlot) {
+            // Retain at least one quarter of the existing table as empty probe
+            // terminators. An uncached new key uses the caller's original live
+            // resolution path; existing keys still keep their first snapshot.
+            if (g_handle_used >= kHandleSlots * 3 / 4) {
+                ++g_handle_uncached;
+                if (hint) *hint = kNoHandleSlot;
+                return kNoHandleSlot;
+            }
+            dst = idx;
+            g_handle_used++;
         }
-        s = HandleSlot{};
-        s.generation = g_handle_generation, s.handle = handle, s.texture_pool = tp, s.sampler_pool = sp;
-        lookup_handle(handle, s.texture, s.sampler, &s.view, &s.has_sampler);
-        s.object = s.texture ? get<Texture>(s.texture) : nullptr;
-        g_handle_used++, g_handle_misses++;
-        if(hint)*hint=&s;
-        return &s;
+        HandleSlotKey& dk = g_handle_keys[dst];
+        HandleSlotData& dd = g_handle_data[dst];
+        dk = HandleSlotKey{};
+        dd = HandleSlotData{};
+        dk.generation = g_handle_generation, dk.handle = handle, dk.texture_pool = tp, dk.sampler_pool = sp;
+        lookup_handle(handle, dk.texture, dd.sampler, &dd.view, &dd.has_sampler);
+        dk.object = dk.texture ? get<Texture>(dk.texture) : nullptr;
+        g_handle_misses++;
+        if (hint) *hint = uint16_t(dst);
+        return dst;
     }
 }
 
@@ -264,6 +410,7 @@ HandleSlot* handle_slot(uint64_t handle,HandleSlot** hint=nullptr) {
 // Here each distinct content gets a block of its own for the submit, found by what it is made from, and dedup keeps
 // one upload of it. The blocks are reused from sets_begin_submit on, where dedup starts over too.
 struct SupportBlock {
+    uint32_t alpha_ref=0;
     float width = 0, height = 0;  // the key: support_buffer_set_viewport's arguments
     SupportBuffer sb;
 };
@@ -287,7 +434,8 @@ size_t g_constants_last[2] = {kBlocks, kBlocks}; // one borrowed slot per graphi
 const SupportBuffer* support_block(float width, float height) {
     const bool track=descriptor_input_validation_on();
     if(track)++g_support_requests;
-    auto matches=[&](size_t k){return std::memcmp(&g_support[k]->width,&width,4)==0&&std::memcmp(&g_support[k]->height,&height,4)==0;};
+    const uint32_t alpha_ref=alpha_reference_bits();
+    auto matches=[&](size_t k){return g_support[k]->alpha_ref==alpha_ref&&std::memcmp(&g_support[k]->width,&width,4)==0&&std::memcmp(&g_support[k]->height,&height,4)==0;};
     if(g_support_last<g_support_used&&matches(g_support_last)){
         if(track)++g_support_hot_hits;
         return &g_support[g_support_last]->sb;
@@ -304,6 +452,7 @@ const SupportBuffer* support_block(float width, float height) {
     g_support_high_water=std::max(g_support_high_water,g_support_used);
     b.width = width, b.height = height;
     b.sb = support_buffer_defaults();
+    b.alpha_ref=alpha_ref;std::memcpy(&b.sb.alpha_test[0],&alpha_ref,4);
     support_buffer_set_viewport(b.sb, width, height);
     return &b.sb;
 }
@@ -360,13 +509,18 @@ VkDescriptorBufferInfo buffer_of(VkCommandBuffer cb, const void* bytes, uint64_t
         Upload u = written_bind(cb, p, size, n);
         return {u.buffer, u.offset, n};
     }
-    Upload u = upload_alloc(n, 256);
-    std::memset(u.ptr, 0, n);
-    if (bytes && size) std::memcpy(u.ptr, bytes, size);
+    const bool needs_wb = bytes && size && (write_back || draw_slow(kSlowUploads));
+    Upload u = needs_wb ? nx::nvn::writeback_upload_alloc(n, 256) : upload_alloc(n, 256);
+    if (bytes && size) {
+        std::memcpy(u.ptr, bytes, size);
+        if (n > size) std::memset(u.ptr + size, 0, n - size);
+    } else {
+        std::memset(u.ptr, 0, n);
+    }
     // Only what a compute shader may have written goes back. Host scratch data came here too and was "written back"
     // after the submit to the stack address it had been built at (the support buffer and c[0] of every stage of every
     // draw, into a dead frame; with NX_ASYNC_GPU from whichever thread retired the submit). NX_DRAW_SLOW keeps that.
-    if (bytes && size && (write_back || draw_slow(kSlowUploads)))
+    if (needs_wb)
         g_write_backs.push_back({u.ptr, const_cast<uint8_t*>(static_cast<const uint8_t*>(bytes)), size});
     return {u.buffer, u.offset, n};
 }
@@ -476,16 +630,18 @@ bool immutable_upload_hints_on(){
 VkDescriptorBufferInfo immutable_upload_of(VkCommandBuffer cb,const uint8_t* source,uint64_t bytes,uint64_t padded,
                                            size_t slot,bool guest){
     static const bool no_dedup=std::getenv("NX_NO_DEDUP")!=nullptr;
-    const uint64_t epoch=g_descriptor_input_epoch,generation=g_immutable_upload_generation;
+    const uint64_t epoch=nx::nvn::g_upload_cache_epoch,generation=g_immutable_upload_generation;
     auto* hint=slot<kImmutableUploadSlots?&g_immutable_upload_hints[slot]:nullptr;
-    const bool allowed=immutable_upload_hints_on()&&!no_dedup&&source&&bytes&&hint&&!draw_slow(~0u)&&!written_ranges_present();
+    const bool disjoint=!guest||!written_ranges_present()||(buffer_range_fastpath_on()&&!written_overlaps(source,bytes));
+    const bool allowed=immutable_upload_hints_on()&&!no_dedup&&source&&bytes&&hint&&!draw_slow(~0u)&&disjoint;
     if(allowed&&hint->source==source&&hint->bytes==bytes&&hint->padded==padded&&
        hint->epoch==epoch&&hint->generation==generation){++g_immutable_upload_hits;return hint->info;}
     ++g_immutable_upload_misses;
     VkDescriptorBufferInfo info;
     if(guest)info=buffer_of(cb,source,bytes,padded);
     else{const Upload u=dedup_upload(source,bytes,padded,256);info={u.buffer,u.offset,padded};}
-    if(allowed&&epoch==g_descriptor_input_epoch&&generation==g_immutable_upload_generation&&!written_ranges_present())
+    const bool store_disjoint=!guest||!written_ranges_present()||(buffer_range_fastpath_on()&&!written_overlaps(source,bytes));
+    if(allowed&&epoch==nx::nvn::g_upload_cache_epoch&&generation==g_immutable_upload_generation&&store_disjoint)
         *hint={source,bytes,padded,epoch,generation,info};
     else if(hint)hint->epoch=0;
     return info;
@@ -498,6 +654,7 @@ struct SetWrite {  // one write of a set, as the set cache compares it
 };
 struct Descriptors {
     VkDescriptorSet sets[4] = {};
+    bool sets_bound = false; // bind_sets compacts writes; copied metadata expires there
     bool reused_buffer_sets = false; // only sets 0/1; textures and storage images always rebuild
     bool buffer_scratch_fallback = false;
     std::vector<VkWriteDescriptorSet> writes;
@@ -529,7 +686,7 @@ struct CachedSet {
     uint32_t at = 0, n = 0;  // its writes in g_set_arena
     VkDescriptorSet set = VK_NULL_HANDLE;
 };
-constexpr uint32_t kSetSlots = 8192;
+constexpr uint32_t kSetSlots = 16384;
 CachedSet g_set_cache[kSetSlots];
 std::vector<SetWrite> g_set_arena;
 uint64_t g_set_generation = 1, g_set_hits = 0, g_set_misses = 0;
@@ -553,6 +710,12 @@ uint64_t handle_bits(H h) {
 // Read-only sets 0/1 can be reused before constructing all their writes. Resolve
 // every source anew and keep the exact same upload invalidation/submit lifetime.
 PreparedBufferBindings g_prepared_buffers;
+struct PreparedGuestRange {
+    const uint8_t* address = nullptr;
+    uint64_t bytes = 0;
+};
+PreparedGuestRange g_prepared_guest_ranges[PreparedBufferBindings::limit];
+size_t g_prepared_guest_range_count = 0;
 PreparedBufferScope prepared_buffer_scope(VkCommandBuffer cb,const ProgramLayout& layout){
     PreparedBufferScope scope;
     scope.memory=nx::nvn::prepared_upload_epoch();scope.submit=g_set_generation;scope.mark=t_replay_mark;
@@ -568,8 +731,15 @@ bool begin_prepared_buffers(VkCommandBuffer cb,const std::vector<const ShaderInf
     static const bool enabled=[](){const char* e=std::getenv("NX_BUFFER_BINDING_REUSE");return !(e&&e[0]=='0');}();
     static const bool no_dedup=std::getenv("NX_NO_DEDUP")!=nullptr;
     static const bool probes=std::getenv("NX_UBO_DUMP")||std::getenv("NX_WPROBE");
-    auto reject=[](){g_prepared_buffers.reject();return false;};
-    if(!enabled||no_dedup||probes||!set_cache_on()||!t_replay_mark||draw_slow(~0u)||written_ranges_present()||
+    g_prepared_guest_range_count=0;
+    auto reject=[](){g_prepared_guest_range_count=0;g_prepared_buffers.reject();return false;};
+    static const bool material_capture=std::getenv("NX_RT_MATERIAL_CAPTURE_SHADER")!=nullptr;
+    if(material_capture)for(const auto* shader:shaders)if(reflection_scene_capture_material_wanted(shader))return reject();
+    if(live_reflections_requested())for(const auto* shader:shaders)
+        if(shader&&shader->stage==ShaderStage::Vertex&&live_reflection_position_contract(shader))return reject();
+    const bool ranges=written_ranges_present();
+    if(!enabled||no_dedup||probes||!set_cache_on()||!t_replay_mark||draw_slow(~0u)||
+       (ranges&&!buffer_range_fastpath_on())||
        layout.bindings.buffers.empty()||layout.bindings.buffers.size()>PreparedBufferBindings::limit||
        !layout.bindings.storage_buffers.empty()||!layout.bindings.images.empty())return reject();
     if(!g_prepared_buffers.admit(g_buffer_bindings_revision,reinterpret_cast<uintptr_t>(&layout)))return false;
@@ -581,29 +751,34 @@ bool begin_prepared_buffers(VkCommandBuffer cb,const std::vector<const ShaderInf
         if(!shader||!binding||binding->set>1||binding->count!=1||
            (shader->stage!=ShaderStage::Vertex&&shader->stage!=ShaderStage::Fragment))return reject();
         const auto& b=*binding;const int stage=api_stage(shader->stage);
-        const uint8_t* address=nullptr;uint64_t bytes=0,minimum=16;
+        const uint8_t* address=nullptr;uint64_t bytes=0,minimum=16;bool is_guest=false;
         switch(b.nvn.source){
             case NvnSource::SupportBuffer:
                 // Viewport bits and revision identify this immutable host input.
                 // The original builder rejects publication on scratch fallback.
                 address=reinterpret_cast<const uint8_t*>(uintptr_t(1));bytes=sizeof(SupportBuffer);break;
             case NvnSource::ConstantData:
-                address=shader->constants.data();bytes=shader->constants.size();break;
+                address=shader->constants.data();bytes=shader->constants.size();is_guest=true;break;
             case NvnSource::UniformBlock:
             case NvnSource::UniformAsStorage:{
                 if(b.nvn.index<0||b.nvn.index>=18)return reject();
                 const auto& range=g_state.uniforms[stage][b.nvn.index];
                 address=range.address?guest_bytes(range.address):nullptr;bytes=std::min<uint64_t>(range.size,0x10000);
                 const bool indexed=b.set==0&&b.binding<64&&(dynamic_uniform_bindings(shader)>>b.binding&1);
-                minimum=indexed?0x10000:0x1000;break;
+                minimum=indexed?0x10000:0x1000;is_guest=true;break;
             }
             case NvnSource::DriverConstants:
                 // The revision changes whenever any storage binding changes.
                 address=reinterpret_cast<const uint8_t*>(uintptr_t(1));bytes=minimum=0x1000;break;
             default:return reject();
         }
-        // Null/unmapped inputs and host scratch fallbacks take the original path.
+        // Null/unmapped inputs, GPU-written overlapping ranges, and host scratch fallbacks take the original path.
         if(!address||!bytes)return reject();
+        if(is_guest){
+            if(ranges&&written_overlaps(address,bytes))return reject();
+            if(g_prepared_guest_range_count<PreparedBufferBindings::limit)
+                g_prepared_guest_ranges[g_prepared_guest_range_count++]={address,bytes};
+        }
         if(!g_prepared_buffers.add({reinterpret_cast<uintptr_t>(shader),reinterpret_cast<uintptr_t>(address),bytes,minimum,
             uint32_t(b.set),uint32_t(b.binding),uint32_t(b.type),uint32_t(b.nvn.source)}))return false;
     }
@@ -620,7 +795,16 @@ bool begin_prepared_buffers(VkCommandBuffer cb,const std::vector<const ShaderInf
 }
 void finish_prepared_buffers(VkCommandBuffer cb,const ProgramLayout& layout){
     if(!g_prepared_buffers.pending())return;
-    if(g_sets.buffer_scratch_fallback){g_prepared_buffers.reject();return;}
+    if(g_sets.buffer_scratch_fallback){g_prepared_guest_range_count=0;g_prepared_buffers.reject();return;}
+    if(written_ranges_present()){
+        if(!buffer_range_fastpath_on()){g_prepared_guest_range_count=0;g_prepared_buffers.reject();return;}
+        for(size_t i=0;i<g_prepared_guest_range_count;++i){
+            if(written_overlaps(g_prepared_guest_ranges[i].address,g_prepared_guest_ranges[i].bytes)){
+                g_prepared_guest_range_count=0;g_prepared_buffers.reject();return;
+            }
+        }
+    }
+    g_prepared_guest_range_count=0;
     if(g_sets.reused_buffer_sets){g_prepared_buffers.finish_reuse(prepared_buffer_scope(cb,layout));return;}
     PreparedBufferOutputs output;
     output.sets={handle_bits(g_sets.sets[0]),handle_bits(g_sets.sets[1])};output.dynamic=g_sets.dynamic;
@@ -701,11 +885,12 @@ void resolve_sets(const ProgramLayout& layout) {
 std::vector<WriteBack>& separate_write_backs() { return g_write_backs; }
 
 void texture_for(uint64_t handle, uint64_t& texture, SamplerInfo& sampler, ViewInfo* view) {
-    HandleSlot* s = handle_slot(handle);
-    if (!s) return lookup_handle(handle, texture, sampler, view);
-    texture = s->texture;
-    if (s->has_sampler) sampler = s->sampler;
-    if (view) *view = s->view;
+    const uint32_t idx = handle_slot(handle);
+    if (idx == kNoHandleSlot) return lookup_handle(handle, texture, sampler, view);
+    texture = g_handle_keys[idx].texture;
+    const HandleSlotData& d = g_handle_data[idx];
+    if (d.has_sampler) sampler = d.sampler;
+    if (view) *view = d.view;
 }
 
 // Descriptor sets for a program's stages from the bound state: buffers (sets 0/1), textures (set 2, g_textures as
@@ -756,6 +941,7 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
         d.writes.clear(), d.set_index.clear(), d.buffers.clear(), d.images.clear(), d.tex_writes.clear();
     d.dynamic = 0;
     d.reused_buffer_sets = false;
+    d.sets_bound = false;
     d.buffer_scratch_fallback = false;
     const bool every_set = draw_slow(kSlowEmptySets), shared = !draw_slow(kSlowUploads), cached = set_cache_on();
     for (int k = 0; k < 4; k++) d.sets[k] = every_set ? descriptor_set(layout.sets[k]) : VK_NULL_HANDLE;
@@ -786,6 +972,7 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
         if(validate_inputs)memo_fallbacks|=1; // actual support cache fallback
         if (!sb_built) {
             sb = support_buffer_defaults();
+            const uint32_t alpha_ref=alpha_reference_bits();std::memcpy(&sb.alpha_test[0],&alpha_ref,4);
             support_buffer_set_viewport(sb, vw, vh);
             sb_built = true;
         }
@@ -803,6 +990,8 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
     // that read what the dispatch writes see it, as on the GPU.
     for (auto [s, binding] : layout.bindings.storage_buffers) {
         const DescriptorBinding& b = *binding;
+        if (s->stage != ShaderStage::Compute &&
+            (b.set > 1 || b.count != 1 || b.type != DescriptorType::StorageBuffer)) written_count_untracked();
         const uint8_t* p;
         uint64_t size;
         if (storage(s, b, api_stage(s->stage), p, size) && p && size && !written_separate())
@@ -956,6 +1145,9 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
                 // At least 64 KB: Metal does not bound-check, and a shader writing past a small or missing
                 // buffer overwrote the next data in the upload buffer (garbage everywhere after a compute).
                 info = storage_buffer_of(cb,shaders,b,p,size,written);
+                // Graphics storage may write even when the compute write-back policy says otherwise.
+                // Track the actual descriptor, including read-upload aliases; never infer readonly here.
+                if (s->stage != ShaderStage::Compute) written_track_storage(info);
                 break;
             }
             case NvnSource::DriverConstants: {
@@ -1023,16 +1215,46 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
         if(memo.mismatches!=old_mismatches)++g_memo_mismatch_fallbacks[memo_fallbacks&3];
     }
     const DrawTextures& t = g_textures;
-    for (size_t k = 0; k < t.bindings.size(); k++) {
-        auto [s, b] = t.bindings[k];
+    const TexBindings& tex_bindings = current_tex_bindings();
+    for (size_t k = 0; k < tex_bindings.size(); k++) {
+        auto [s, b] = tex_bindings[k];
         const ResolvedTexture r = k < t.resolved.size() ? t.resolved[k] : ResolvedTexture{};
         VkDescriptorImageInfo ii{};
         ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         // The image the view really belongs to (null: the 1x1 dummy, which lives in SHADER_READ_ONLY and stays
         // there). bind_sets corrects ii.imageLayout to this image's layout at bind time.
         GpuImage* sampled_image = nullptr;
-        ii.imageView = r.texture ? sampled_view(cb, r.texture, b->image, &r.view, &ii.imageLayout, &sampled_image)
-                                 : dummy_view(cb, b->image);
+        if (k < g_pre_resolved.size() && g_pre_resolved[k].valid) {
+            const PreResolvedTex& pr = g_pre_resolved[k];
+            ii.imageView = pr.view;
+            ii.imageLayout = pr.layout;
+            sampled_image = pr.image;
+        } else {
+            ii.imageView = r.texture ? sampled_view(cb, r.texture, b->image, &r.view, &ii.imageLayout, &sampled_image)
+                                     : dummy_view(cb, b->image);
+            if (tex_resolve_cache_on() && r.texture && sampled_image && ii.imageView != VK_NULL_HANDLE &&
+                k < g_pre_resolved.size() && g_pre_resolved[k].slot != kNoHandleSlot) {
+                const uint32_t slot = g_pre_resolved[k].slot;
+                const HandleSlotKey& sk = g_handle_keys[slot];
+                if (sk.generation == g_handle_generation && sk.texture == r.texture && sk.object &&
+                    !pass_wrote(sampled_image) && !clears_pending_image(sampled_image)) {
+                    HandleSlotData& sd = g_handle_data[slot];
+                    sd.resolved_epoch = g_tex_resolve_epoch;
+                    sd.resolved_frame = nx::g_frame.load(std::memory_order_relaxed);
+                    sd.resolved_type = view_type(b->image);
+                    sd.resolved_shadow = r.shadow;
+                    sd.resolved_ready = true;
+                    sd.resolved_dummy = false;
+                    sd.resolved_uploaded = sampled_image->uploaded;
+                    sd.resolved_rendered = sampled_image->rendered;
+                    sd.resolved_alpha_from_r = sampled_image->alpha_from_r;
+                    sd.resolved_image = sampled_image;
+                    sd.resolved_view = ii.imageView;
+                    sd.resolved_layout = ii.imageLayout;
+                    resolved_slot_register(slot, sampled_image);
+                }
+            }
+        }
         ii.sampler = r.vk_sampler ? r.vk_sampler : sampler_for(r.sampler, r.shadow);
         // NX_TRACE_SHADOW=1: every set-2 write of a binding the shader declares as a DEPTH image, with the decision
         // that produced its sampler. This is the measurement VUID-vkCmdDrawIndexed-None-06479 needs: which binding,
@@ -1086,9 +1308,147 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
 // A set with no binding in the layout is statically used by no shader, so nothing need be bound there: the runs of
 // sets build_sets allocated are bound, in ascending order (each bind leaves the lower sets, bound with this same
 // layout, undisturbed).
-void bind_sets(VkCommandBuffer cb, VkPipelineBindPoint point, const ProgramLayout& layout) {
+bool copied_buffer_observation(uint32_t set,uint32_t binding,VkDescriptorBufferInfo& info){
+    if(g_sets.reused_buffer_sets||g_sets.sets_bound)return false;
+    for(size_t n=0;n<g_sets.writes.size();++n){const auto& w=g_sets.writes[n];
+        if(g_sets.set_index[n]!=set||w.dstBinding!=binding||!w.pBufferInfo)continue;
+        auto result=*w.pBufferInfo;if(set==0&&binding<64&&(g_sets.dynamic>>binding&1)){
+            if(result.offset>UINT64_MAX-g_sets.dynamic_offset[binding])return false;result.offset+=g_sets.dynamic_offset[binding];}
+        info=result;return true;
+    }return false;
+}
+bool bound_texture_observation(size_t index,const ShaderInfo* shader,uint32_t set,uint32_t binding,GpuImage*& image,VkDescriptorImageInfo& info){
+    const TexBindings& tex_bindings = current_tex_bindings();
+    if(!shader||!g_sets.sets_bound||index>=g_sets.tex_writes.size()||index>=tex_bindings.size())return false;
+    const auto& [owner,b]=tex_bindings[index];const auto& write=g_sets.tex_writes[index];
+    if(owner!=shader||!b||b->set!=set||b->binding!=binding||!write.info||!write.info->imageView)return false;
+    image=write.image;info=*write.info;return true;
+}
+bool copied_uniform_upload(const ShaderInfo* shader,unsigned slot,uint64_t bytes,VkDescriptorBufferInfo& out){
+    if(!shader||g_sets.reused_buffer_sets||g_sets.sets_bound)return false;
+    for(const auto& b:shader->refl.bindings){
+        if((b.nvn.source!=NvnSource::UniformBlock&&b.nvn.source!=NvnSource::UniformAsStorage)||b.nvn.index!=int(slot))continue;
+        for(size_t i=0;i<g_sets.writes.size();++i){const auto& w=g_sets.writes[i];
+            if(g_sets.set_index[i]!=b.set||w.dstBinding!=b.binding||!w.pBufferInfo)continue;
+            auto info=*w.pBufferInfo;
+            if(info.range<bytes)return false;
+            if(b.set==0&&b.binding<64&&(g_sets.dynamic>>b.binding&1)){
+                if(info.offset>UINT64_MAX-g_sets.dynamic_offset[b.binding])return false;
+                info.offset+=g_sets.dynamic_offset[b.binding];
+            }
+            out=info;return true;
+        }
+    }
+    return false;
+}
+ namespace {
+ BoundDrawSets g_bound_draw_sets;
+ struct DescBindCache {
+     VkCommandBuffer cb = VK_NULL_HANDLE;
+     uint64_t generation = 0;
+     VkPipelineBindPoint point = VK_PIPELINE_BIND_POINT_MAX_ENUM;
+     VkPipelineLayout layout = VK_NULL_HANDLE;
+     VkDescriptorSet sets[4] = {};
+     uint32_t dyn_count = 0;
+     uint32_t dyn_offsets[64] = {};
+     bool valid = false;
+ };
+ DescBindCache g_desc_bind_cache;
+ uint64_t g_desc_bind_generation = 1;
+ uint64_t g_desc_bind_hits = 0, g_desc_bind_misses = 0;
+ bool desc_bind_cache_on() {
+     static const bool on = [] {
+         const char* e = std::getenv("NX_DESC_BIND_CACHE");
+         return !(e && e[0] == '0');
+     }();
+     return on;
+ }
+ void bind_descriptor_runs(VkCommandBuffer cb,VkPipelineBindPoint point,VkPipelineLayout layout,const VkDescriptorSet* sets,uint32_t count,const uint32_t* offsets){
+     const bool use_cache = desc_bind_cache_on() && !draw_slow(kSlowEmptySets) && count <= 64;
+     if (use_cache && g_desc_bind_cache.valid &&
+         g_desc_bind_cache.cb == cb &&
+         g_desc_bind_cache.generation == g_desc_bind_generation &&
+         g_desc_bind_cache.point == point &&
+         g_desc_bind_cache.layout == layout) {
+         // Per-set dirty check: with identical layout, binding set k does not disturb sets j != k.
+         // Dynamic offsets belong exclusively to set 0 (verified in build_sets / bind_sets).
+         uint32_t dirty = 0;
+         if (sets[0]) {
+             if (g_desc_bind_cache.sets[0] != sets[0] ||
+                 g_desc_bind_cache.dyn_count != count ||
+                 (count > 0 && std::memcmp(g_desc_bind_cache.dyn_offsets, offsets, count * sizeof(uint32_t)) != 0))
+                 dirty |= 1u;
+         }
+         for (uint32_t k = 1; k < 4; ++k) {
+             if (sets[k] && g_desc_bind_cache.sets[k] != sets[k]) dirty |= 1u << k;
+         }
+         if (!dirty) {
+             ++g_desc_bind_hits;
+             return;
+         }
+         ++g_desc_bind_misses;
+         for (uint32_t k = 0; k < 4;) {
+             if (!(dirty >> k & 1)) {
+                 ++k;
+                 if (!sets[k - 1]) ++g_sets_skipped;
+                 continue;
+             }
+             uint32_t n = 1;
+             while (k + n < 4 && (dirty >> (k + n) & 1)) ++n;
+             CpuReplayScope detail_bind(CpuReplayStage::DescriptorBind);
+             p_vkCmdBindDescriptorSets(cb, point, layout, k, n, sets + k, k == 0 ? count : 0, k == 0 ? offsets : nullptr);
+             for (uint32_t j = k; j < k + n; ++j) g_desc_bind_cache.sets[j] = sets[j];
+             if (k == 0) {
+                 g_desc_bind_cache.dyn_count = count;
+                 if (count) std::memcpy(g_desc_bind_cache.dyn_offsets, offsets, count * sizeof(uint32_t));
+             }
+             k += n;
+         }
+         return;
+     }
+     ++g_desc_bind_misses;
+     for(uint32_t k=0;k<4;){
+         if(!sets[k]){++k;++g_sets_skipped;continue;}
+         uint32_t n=1;while(k+n<4&&sets[k+n])++n;
+         CpuReplayScope detail_bind(CpuReplayStage::DescriptorBind);
+         p_vkCmdBindDescriptorSets(cb,point,layout,k,n,sets+k,k==0?count:0,k==0?offsets:nullptr);
+         k+=n;
+     }
+     if (use_cache) {
+         g_desc_bind_cache.cb = cb;
+         g_desc_bind_cache.generation = g_desc_bind_generation;
+         g_desc_bind_cache.point = point;
+         g_desc_bind_cache.layout = layout;
+         g_desc_bind_cache.sets[0] = sets[0];
+         g_desc_bind_cache.sets[1] = sets[1];
+         g_desc_bind_cache.sets[2] = sets[2];
+         g_desc_bind_cache.sets[3] = sets[3];
+         g_desc_bind_cache.dyn_count = count;
+         if (count) std::memcpy(g_desc_bind_cache.dyn_offsets, offsets, count * sizeof(uint32_t));
+         g_desc_bind_cache.valid = true;
+     } else {
+         g_desc_bind_cache.valid = false;
+     }
+ }
+ }
+ void desc_bind_cache_invalidate() {
+     g_desc_bind_cache.valid = false;
+     g_desc_bind_cache.layout = VK_NULL_HANDLE;
+     std::memset(g_desc_bind_cache.sets, 0, sizeof g_desc_bind_cache.sets);
+     ++g_desc_bind_generation;
+ }
+ bool bound_draw_sets(VkCommandBuffer cb,const ProgramLayout& layout,BoundDrawSets& out){
+     if(g_bound_draw_sets.cb!=cb||g_bound_draw_sets.layout!=layout.layout)return false;
+     out=g_bound_draw_sets;return true;
+ }
+ void rebind_draw_sets(const BoundDrawSets& d){
+     desc_bind_cache_invalidate();
+     bind_descriptor_runs(d.cb,VK_PIPELINE_BIND_POINT_GRAPHICS,d.layout,d.sets,d.count,d.offsets);
+ }
+ void bind_sets(VkCommandBuffer cb, VkPipelineBindPoint point, const ProgramLayout& layout) {
     CpuReplayScope cpu_scope(CpuReplayStage::DriverCommands);
     Descriptors& d = g_sets;
+    d.sets_bound=true;
     // VUID-vkCmdDrawIndexed-imageLayout-00344. build_sets runs BEFORE begin_rendering (nvn_draw.cpp:595 then :633),
     // and sampled_view (nvn_pipeline.cpp:1109-1110) both transitions the image and decides what the descriptor will
     // declare. begin_rendering then moves the same image to GENERAL and latches rendered -- so a draw that BEGINS a
@@ -1110,48 +1470,80 @@ void bind_sets(VkCommandBuffer cb, VkPipelineBindPoint point, const ProgramLayou
     // Set 0's dynamic offsets, in binding order (every dynamic binding of the layout; one no stage wrote: 0).
     uint32_t offsets[64];
     uint32_t noff = 0;
-    for (uint64_t m = layout.dynamic; m; m &= m - 1) {
+     for (uint64_t m = layout.dynamic; m; m &= m - 1) {
         uint32_t b = uint32_t(__builtin_ctzll(m));
-        offsets[noff++] = d.dynamic >> b & 1 ? d.dynamic_offset[b] : 0;
-    }
+         offsets[noff++] = d.dynamic >> b & 1 ? d.dynamic_offset[b] : 0;
+     }
+     static const bool native_capture=[] {const char* p=std::getenv("NX_RT_NATIVE_VERTEX_CAPTURE");return p&&std::strcmp(p,"1")==0;}();
+     if(native_capture)g_bound_draw_sets={};
+     if(native_capture&&point==VK_PIPELINE_BIND_POINT_GRAPHICS){
+         g_bound_draw_sets.cb=cb;g_bound_draw_sets.layout=layout.layout;g_bound_draw_sets.count=noff;
+         std::copy(d.sets,d.sets+4,g_bound_draw_sets.sets);
+         std::copy(offsets,offsets+noff,g_bound_draw_sets.offsets);
+     }
     if (draw_slow(kSlowEmptySets)) {
+        g_desc_bind_cache.valid = false;
         {
             CpuReplayScope detail_bind(CpuReplayStage::DescriptorBind);
             p_vkCmdBindDescriptorSets(cb, point, layout.layout, 0, 4, d.sets, noff, offsets);
         }
         return;
     }
-    for (uint32_t k = 0; k < 4;) {
-        if (!d.sets[k]) {
-            k++, g_sets_skipped++;
-            continue;
-        }
-        uint32_t n = 1;
-        while (k + n < 4 && d.sets[k + n]) n++;
-        {
-            CpuReplayScope detail_bind(CpuReplayStage::DescriptorBind);
-            p_vkCmdBindDescriptorSets(cb, point, layout.layout, k, n, d.sets + k, k == 0 ? noff : 0, offsets);
-        }
-        k += n;
-    }
+    bind_descriptor_runs(cb,point,layout.layout,d.sets,noff,offsets);
 }
+
+// Updates descriptor sets and captures {sets[0..3], dyn_count, dyn_offsets} for
+// deferred secondary command buffer recording without emitting vkCmdBindDescriptorSets on `cb`.
+void bind_sets_capture(VkCommandBuffer cb, const ProgramLayout& layout,
+                       VkDescriptorSet out_sets[4], uint32_t& out_dyn_count, uint32_t out_dyn_offsets[64]) {
+    CpuReplayScope cpu_scope(CpuReplayStage::DriverCommands);
+    Descriptors& d = g_sets;
+    d.sets_bound = true;
+    for (Descriptors::TexWrite& tw : d.tex_writes)
+        if (tw.image && tw.info) tw.info->imageLayout = tw.image->layout;
+    if (set_cache_on()) resolve_sets(layout);
+    finish_prepared_buffers(cb, layout);
+    if (!d.writes.empty()) {
+        CpuReplayScope detail_update(CpuReplayStage::DescriptorUpdate);
+        p_vkUpdateDescriptorSets(vk_device(), uint32_t(d.writes.size()), d.writes.data(), 0, nullptr);
+    }
+    uint32_t noff = 0;
+    for (uint64_t m = layout.dynamic; m; m &= m - 1) {
+        uint32_t b = uint32_t(__builtin_ctzll(m));
+        out_dyn_offsets[noff++] = (d.dynamic >> b & 1) ? d.dynamic_offset[b] : 0;
+    }
+    out_dyn_count = noff;
+    std::copy(d.sets, d.sets + 4, out_sets);
+    g_desc_bind_cache.valid = false;
+}
+
+// Private fast6 subresource-aware pass_wrote (implemented in src-o3/nvn_draw.cpp).
+bool pass_wrote_view(const GpuImage* img, const ViewInfo& v);
 
 // Texture bindings of a program's stages and their handles, into g_textures. kNeedBreak: one needs a transfer or a
 // layout change (so no render pass may be open while the sets are built); kSampledPending: one has a pending clear.
 uint32_t gather_textures(const ProgramLayout& layout) {
     CpuReplayScope cpu_scope(CpuReplayStage::Resources);
     DrawTextures& t = g_textures;
-    if (draw_slow(kSlowScratch))
+    const TexBindings& bindings = layout.bindings.textures;
+    g_tex_bindings_ptr = &bindings;
+    if (draw_slow(kSlowScratch)) {
         t = DrawTextures{};
-    else
-        t.bindings.clear();
-    t.bindings = layout.bindings.textures;
+        t.bindings = bindings;
+    } else if (studio_sig_on()) {
+        t.bindings = bindings;
+    }
+    const size_t tex_count = bindings.size();
     uint32_t out = layout.bindings.images.empty() ? 0 : kNeedBreak;  // storage images change layout
-    t.handles.assign(t.bindings.size(), 0);
-    t.resolved.assign(t.bindings.size(), ResolvedTexture{});
+    t.handles.resize(tex_count);
+    t.resolved.resize(tex_count);
+    g_pre_resolved.resize(tex_count);
+    const bool resolve_cache = tex_resolve_cache_on();
+    const bool is_pass_open = pass_open();
     const uint64_t submit_ns = submit_start_ns();
-    for (size_t k = 0; k < t.bindings.size(); k++) {
-        auto [s, b] = t.bindings[k];
+    const uint64_t cur_frame = nx::g_frame.load(std::memory_order_relaxed);
+    for (size_t k = 0; k < tex_count; k++) {
+        auto [s, b] = bindings[k];
         int st = api_stage(s->stage);
         uint64_t handle = 0;
         if (b->nvn.source == NvnSource::SamplerBinding && b->nvn.index >= 0 && b->nvn.index < 32)
@@ -1163,19 +1555,26 @@ uint32_t gather_textures(const ProgramLayout& layout) {
         }
         t.handles[k] = handle;
         ResolvedTexture& r = t.resolved[k];
+        r.vk_sampler = VK_NULL_HANDLE;
         uint64_t texture = 0;
         // A pool entry naming a texture that no longer exists samples the dummy, like no texture: it ended the
         // render pass at every draw (~1.4M times in a run, docs/nvn/DEBUG.md #34).
-        HandleSlot** hint=b->nvn.source==NvnSource::SamplerBinding&&b->nvn.index>=0&&b->nvn.index<32?
-            &g_bound_handle_slots[st][b->nvn.index]:nullptr;
-        HandleSlot* slot = handle_slot(handle,hint);
-        if (slot) {
-            if (slot->object) texture = slot->texture, slot->object->last_sampled = submit_ns;
-            r.sampler = slot->sampler, r.view = slot->view;
+        uint16_t* hint = b->nvn.source == NvnSource::SamplerBinding && b->nvn.index >= 0 && b->nvn.index < 32
+                             ? &g_bound_handle_slots[st][b->nvn.index]
+                             : nullptr;
+        const uint32_t slot = handle_slot(handle, hint);
+        Texture* sampled_obj = nullptr;
+        if (slot != kNoHandleSlot) {
+            const HandleSlotKey& sk = g_handle_keys[slot];
+            const HandleSlotData& sd = g_handle_data[slot];
+            if (sk.object) texture = sk.texture, sampled_obj = sk.object, sk.object->last_sampled = submit_ns;
+            r.sampler = sd.sampler, r.view = sd.view;
         } else {
+            r.sampler = SamplerInfo{};
+            r.view = ViewInfo{};
             lookup_handle(handle, texture, r.sampler, &r.view);
             if (Texture* sampled = texture ? get<Texture>(texture) : nullptr)
-                sampled->last_sampled = submit_ns;
+                sampled_obj = sampled, sampled->last_sampled = submit_ns;
             else
                 texture = 0;
         }
@@ -1186,6 +1585,41 @@ uint32_t gather_textures(const ProgramLayout& layout) {
         // report compare mode 0, yet VUID-vkCmdDrawIndexed-None-06479 fires anyway, because the layer's rule is about
         // the VIEW the shader compares against -- the sampler never enters into it.
         r.shadow = b->image.depth;
+        g_pre_resolved[k].valid = false;
+        g_pre_resolved[k].slot = slot;
+        if (slot != kNoHandleSlot) {  // the same for every draw: a cache key built per binding otherwise (nvn_sampler.cpp)
+            HandleSlotData& sd = g_handle_data[slot];
+            VkSampler& vk = sd.vk_sampler[r.shadow ? 1 : 0];
+            if (!vk) vk = sampler_for(sd.sampler, r.shadow);
+            r.vk_sampler = vk;
+            const HandleSlotKey& sk = g_handle_keys[slot];
+            if (resolve_cache && sk.object && sd.resolved_ready && sd.resolved_image &&
+                (!sk.object->image || sk.object->image.get() == sd.resolved_image) &&
+                sd.resolved_image->image != VK_NULL_HANDLE &&
+                sd.resolved_view != VK_NULL_HANDLE &&
+                sd.resolved_epoch == g_tex_resolve_epoch &&
+                ((!sd.resolved_alpha_from_r && !sk.object->stride) || sd.resolved_frame == cur_frame) &&
+                sd.resolved_type == view_type(b->image) &&
+                sd.resolved_shadow == r.shadow &&
+                sd.resolved_image->layout == sd.resolved_layout &&
+                sd.resolved_image->uploaded == sd.resolved_uploaded &&
+                sd.resolved_image->rendered == sd.resolved_rendered &&
+                sd.resolved_image->alpha_from_r == sd.resolved_alpha_from_r &&
+                !sk.object->has_writes.load(std::memory_order_acquire) &&
+                (!sk.object->dirty.load(std::memory_order_acquire) || sd.resolved_image->rendered) &&
+                (!is_pass_open || !pass_wrote_view(sd.resolved_image, sd.view)) &&
+                !clears_pending_image(sd.resolved_image)) {
+                ++g_tex_resolve_hits;
+                if (sd.resolved_frame != cur_frame) {
+                    sd.resolved_frame = cur_frame;
+                    nx::nvn::touch_descriptor_image(sd.resolved_image, cur_frame);
+                }
+                r.texture = texture;
+                g_pre_resolved[k] = {true, slot, sd.resolved_image, sd.resolved_view, sd.resolved_layout};
+                continue;
+            }
+        }
+        if (resolve_cache && texture) ++g_tex_resolve_misses;
         // What the layer actually requires: the image view being compared must be a format with
         // VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT. The guest leaves a colour texture in a slot its
         // shader declares as depth -- measured on the two flagged bindings, both resolve to a 4x4 R32_SFLOAT
@@ -1194,7 +1628,7 @@ uint32_t gather_textures(const ProgramLayout& layout) {
         // D32_SFLOAT, cleared to 1, which is a legal comparison and a deterministic result. The decision is made from
         // the SHADER's declaration and the resolved image's aspect only, so it is the same on every draw.
         if (b->image.depth && texture) {
-            GpuImage* img = image_of(texture);
+            GpuImage* img = image_of_known(texture, sampled_obj);
             if (img && img->aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
                 // NX_TRACE_SHADOW=1: the slots behind VUID-vkCmdDrawIndexed-None-06479, with what each decided. This
                 // is the measurement v1's Q3 was missing: which handle, size, format and guest compare mode sit
@@ -1213,19 +1647,14 @@ uint32_t gather_textures(const ProgramLayout& layout) {
                 texture = 0;
             }
         }
-        if (slot) {  // the same for every draw: a cache key built per binding otherwise (nvn_sampler.cpp)
-            VkSampler& vk = slot->vk_sampler[r.shadow ? 1 : 0];
-            if (!vk) vk = sampler_for(slot->sampler, r.shadow);
-            r.vk_sampler = vk;
-        }
         r.texture = texture;
         GpuImage* img = nullptr; // PATCH-SAMPLED-IMAGE-REUSE: use the image checked just above.
-        if (texture ? !sampled_ready_image(texture, img) : !dummy_ready(b->image)) out |= kNeedBreak;
+        if (texture ? !sampled_ready_image_known(texture, sampled_obj, img) : !dummy_ready(b->image)) out |= kNeedBreak;
         if (!texture) continue;
         // Sampling one of the open pass's targets (a depth buffer read back by the character lighting) needs what
         // was rendered stored first: a fresh pass. SetRenderTargets used to end every pass, which did this by chance
         // (docs/nvn/DEBUG.md #35). Only when a draw of this pass wrote it (pass_wrote, nvn_draw.cpp).
-        if (pass_wrote(img)) out |= kNeedBreak;
+        if (is_pass_open && pass_wrote_view(img, r.view)) out |= kNeedBreak;
         if (clears_pending_image(img)) out |= kNeedBreak | kSampledPending;
     }
     return out;
@@ -1242,6 +1671,18 @@ Upload zero_stream() {
     return z;
 }
 
+struct IbUploadHint {
+    const uint8_t* ptr = nullptr;
+    uint64_t size = 0;
+    uint64_t align = 0;
+    uint64_t epoch = 0;
+    Upload upload{};
+};
+    static constexpr size_t kIbUploadHintSlots = 512;
+static IbUploadHint g_ib_upload_hints[kIbUploadHintSlots][2];
+static uint8_t g_ib_hint_next[kIbUploadHintSlots] = {};
+static uint64_t g_ib_hint_hits = 0, g_ib_hint_misses = 0;
+
 // draw_inputs (nvn_written.cpp) with the indices shared: a mesh drawn in several passes of a submit (depth, shadows,
 // colour) had its index buffer copied each time. Guest bytes, like the vertex streams, so dedup's rule holds; 8-bit
 // indices are widened per draw as before.
@@ -1254,18 +1695,57 @@ bool draw_inputs_shared(VkCommandBuffer cb, const ShaderInfo* vs, bool indexed, 
     if (!p) return false;
     in.index_type = vk_index_type(c.mask);
     uint64_t bytes = uint64_t(uint32_t(c.i[0])) * index_size(c.mask);
-    if (!written_read(cb, p, bytes, bytes, index_size(c.mask), in.index)) in.index = dedup_upload(p, bytes, bytes, 16);
+    uint64_t align = index_size(c.mask);
+    in.index_bytes = bytes;
+    static const bool no_dedup = std::getenv("NX_NO_DEDUP") != nullptr;
+    const bool can_hint = !no_dedup && !draw_slow(~0u);
+    const bool disjoint = !written_ranges_present() || (buffer_range_fastpath_on() && !written_overlaps(p, bytes));
+    const uint64_t epoch = nx::nvn::g_vb_ib_epoch;
+    const size_t slot = ((reinterpret_cast<uintptr_t>(p) >> 4) ^ (reinterpret_cast<uintptr_t>(p) >> 12) ^ (bytes >> 4)) & (kIbUploadHintSlots - 1);
+    if (can_hint && disjoint && epoch != 0 && bytes) {
+        for (size_t w = 0; w < 2; ++w) {
+            const IbUploadHint& h = g_ib_upload_hints[slot][w];
+            if (h.epoch == epoch && h.ptr == p && h.size == bytes && h.align == align) {
+                ++g_ib_hint_hits;
+                in.index = h.upload;
+                return true;
+            }
+        }
+    }
+    if (!written_read(cb, p, bytes, bytes, align, in.index)) in.index = dedup_upload(p, bytes, bytes, 16);
+    if (can_hint && disjoint && epoch != 0 && bytes) {
+        ++g_ib_hint_misses;
+        if (nx::nvn::g_vb_ib_epoch == epoch &&
+            (!written_ranges_present() || (buffer_range_fastpath_on() && !written_overlaps(p, bytes)))) {
+            size_t victim = g_ib_hint_next[slot] & 1u;
+            for (size_t w = 0; w < 2; ++w) {
+                if (g_ib_upload_hints[slot][w].epoch != epoch || g_ib_upload_hints[slot][w].ptr == p) {
+                    victim = w;
+                    break;
+                }
+            }
+            if (victim == (g_ib_hint_next[slot] & 1u)) g_ib_hint_next[slot] ^= 1u;
+            g_ib_upload_hints[slot][victim] = {p, bytes, align, epoch, in.index};
+            nx::nvn::vb_ib_hint_mark_pages(p, bytes);
+        }
+    }
     return true;
 }
 
-void sets_begin_submit() {
+ void sets_begin_submit() {
+     g_bound_draw_sets={};
+     g_tex_bindings_ptr = nullptr;
+     desc_bind_cache_invalidate();
     immutable_upload_hints_reset();
     g_prepared_buffers.invalidate();
     // Explicitly forget even if a caller changes submit setup ordering later.
     for(auto& stage:g_uniform_upload_hints)for(auto& hint:stage)hint.epoch=0;
     for(auto& stage:g_uniform_upload_alternates)for(auto& slot:stage)for(auto& hint:slot)hint.epoch=0;
+    for(auto& set:g_ib_upload_hints)for(auto& h:set)h.epoch=0;
+    std::memset(g_ib_hint_next,0,sizeof g_ib_hint_next);
     if(descriptor_input_validation_on())descriptor_input_memo().invalidate();
     handles_reset();
+    g_pre_resolved.clear();
     g_set_generation++, g_set_used = 0, g_set_arena.clear();
     g_support_used = g_constants_used = 0;
     g_support_last=kSupportBlocks;
@@ -1309,6 +1789,10 @@ void lookup_hint_log(){
         (unsigned long long)g_compact_storage_requests,(unsigned long long)g_compact_storage_admitted,(unsigned long long)g_compact_storage_old_bytes,(unsigned long long)g_compact_storage_new_bytes);
     log("nvn: texture binding hints: %llu existing-slot hits; %zu bytes fixed; readiness/layout paths unchanged",
         (unsigned long long)g_handle_hint_hits,sizeof g_bound_handle_slots);
+    log("nvn: index upload hints: %llu hits, %llu misses; %zu bytes fixed",
+        (unsigned long long)g_ib_hint_hits, (unsigned long long)g_ib_hint_misses, sizeof g_ib_upload_hints);
+    log("nvn/handles: resets kept=%llu flushed=%llu",
+        (unsigned long long)g_handle_resets_kept, (unsigned long long)g_handle_resets_flushed);
     if(parallel_upload_prepare_on()){
         const auto& p=g_parallel_upload_counters;
         log("nvn: parallel upload preparation: %llu fresh copies, %llu parallel jobs, %.2f MiB prepared in parallel jobs, %llu workers, %zu KiB threshold; busy %llu unavailable %llu; all jobs complete before return",
@@ -1360,6 +1844,18 @@ VkDescriptorBufferInfo storage_read_fixture_of(VkCommandBuffer cb,const uint8_t*
 }
 uint64_t uniform_range_fixture_hits(){return g_uniform_range_hint_hits;}
 uint64_t uniform_fixture_hits(){return g_uniform_hint_hits;}
+bool alpha_support_fixture(){
+    const float previous=g_alpha_ref;
+    sets_begin_submit();
+    g_alpha_ref=0;const auto* first=support_block(1280,720);
+    g_alpha_ref=0.5f;const auto* second=support_block(1280,720);
+    g_alpha_ref=0;const auto* again=support_block(1280,720);
+    uint32_t a=0,b=0;
+    if(first)std::memcpy(&a,&first->alpha_test[0],4);
+    if(second)std::memcpy(&b,&second->alpha_test[0],4);
+    g_alpha_ref=previous;
+    return first&&second&&first!=second&&first==again&&a==0&&b==0x3f000000u;
+}
 #endif
 
 void sets_log() {
@@ -1375,6 +1871,14 @@ void sets_log() {
     if (g_set_hits + g_set_misses)
         log("nvn: descriptor sets: %llu reused from the submit's cache, %llu made", (unsigned long long)g_set_hits,
             (unsigned long long)g_set_misses);
+    if (g_desc_bind_hits + g_desc_bind_misses)
+        log("nvn: descriptor bind cache: %llu skipped, %llu bound", (unsigned long long)g_desc_bind_hits,
+            (unsigned long long)g_desc_bind_misses);
+    g_desc_bind_hits = g_desc_bind_misses = 0;
+    if ((g_tex_resolve_hits || g_tex_resolve_misses) && std::getenv("NX_RENDER_STATS"))
+        log("nvn: tex resolve cache: %llu hits, %llu misses", (unsigned long long)g_tex_resolve_hits,
+            (unsigned long long)g_tex_resolve_misses);
+    g_tex_resolve_hits = g_tex_resolve_misses = 0;
     if (g_handle_uncached) log("nvn: texture handles: %llu new-key lookups used the uncached path at the fixed table limit",
         (unsigned long long)g_handle_uncached);
     g_handle_uncached = 0;
@@ -1382,3 +1886,31 @@ void sets_log() {
 }
 
 }  // namespace nx::nvn::replay
+
+namespace nx::nvn {
+void invalidate_resolved_textures() { ++replay::g_tex_resolve_epoch; }
+void invalidate_resolved_texture(uint64_t texture) {
+    if (!texture) return;
+    for (uint32_t i = 0; i < replay::kHandleSlots; ++i) {
+        const auto& k = replay::g_handle_keys[i];
+        if (k.generation == replay::g_handle_generation && k.handle != UINT64_MAX && k.texture == texture)
+            replay::g_handle_data[i].resolved_epoch = 0;
+    }
+}
+void invalidate_resolved_texture_image(const GpuImage* img) {
+    if (!img || !replay::g_resolved_slot_count) return;
+    const uint32_t bit = replay::resolved_img_bit(img);
+    if (!(replay::g_resolved_img_bloom[bit >> 6] & (1ull << (bit & 63)))) return;
+    for (uint32_t idx = 0; idx < replay::g_resolved_slot_count; ++idx) {
+        const uint32_t i = replay::g_resolved_slots[idx];
+        const auto& k = replay::g_handle_keys[i];
+        auto& d = replay::g_handle_data[i];
+        if (k.generation == replay::g_handle_generation && k.handle != UINT64_MAX && d.resolved_image == img) {
+            d.resolved_epoch = 0;
+            d.resolved_image = nullptr;
+            d.resolved_view = VK_NULL_HANDLE;
+            d.resolved_ready = false;
+        }
+    }
+}
+}  // namespace nx::nvn

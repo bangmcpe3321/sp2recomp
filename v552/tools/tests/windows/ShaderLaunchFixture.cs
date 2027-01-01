@@ -11,6 +11,7 @@ public static class ShaderLaunchFixture {
   File.WriteAllLines(Path.Combine(data,"memory-environment.txt"),new[]{"NX_MIN_FREE_GB","NX_MEM_LIMIT_GB","NX_IMAGE_RESIDENT_MB","NX_KEEP_LISTS_MB","NX_SHADER_MODULE_CAP","NX_SHADER_WORKERS","NX_MEMORY_REPORT","NX_LANGUAGE","NX_FSR","NX_PRESENT_ASPECT","NX_SP2_RENDER_HEIGHT","NX_DISABLE_DYNAMIC_RESOLUTION","NX_SP2_RES_2580","NX_SP2_LOD_MOD","NX_FRAME_CSV","NX_FRAME_SAMPLE_LIMIT","NX_CPU_REPLAY_PROFILE","NX_GPU_PROFILE","NX_RENDER_STATS","NX_HANDHELD","NX_RENDER_RES","NX_TEMPORAL_AUDIT_PATH"}.Select(key=>key+"="+Environment.GetEnvironmentVariable(key)));
   File.AppendAllText(Path.Combine(data,"memory-environment.txt"),"NX_DESCRIPTOR_INPUT_MEMO="+Environment.GetEnvironmentVariable("NX_DESCRIPTOR_INPUT_MEMO")+Environment.NewLine);
   File.AppendAllText(Path.Combine(data,"memory-environment.txt"),"NX_SKIP_TUTORIAL="+Environment.GetEnvironmentVariable("NX_SKIP_TUTORIAL")+Environment.NewLine);
+  File.AppendAllLines(Path.Combine(data,"memory-environment.txt"),new[]{"NX_DISCORD_PRESENCE","NX_DISCORD_CLIENT_ID"}.Select(key=>key+"="+Environment.GetEnvironmentVariable(key)));
   bool compile=args.SequenceEqual(new[]{"--compile-shaders-only"});
   File.AppendAllText(Path.Combine(data,"order.log"),compile?"precompile\n":"game\n");
   if(compile) {

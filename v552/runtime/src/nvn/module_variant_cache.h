@@ -14,6 +14,8 @@ struct ModuleBuildTiming {
     void finish(size_t bytes);
 };
 bool module_variants_begin();
+void module_variant_prime(const ShaderInfo*);
+void module_variant_forget(const ShaderInfo*);
 bool module_variants_save();
 void module_variants_log();
 bool module_variant_read(const ShaderInfo*,const std::string&,uint32_t,const std::string&,std::vector<uint32_t>&,bool&);

@@ -1,6 +1,6 @@
-# Splatoon 2 Recompiled v1.0.6 — Windows x64
+# Splatoon 2 Recompiled v1.0.7 — Windows x64
 
-This PC build v1.0.6 requires USA game v5.5.2. It remains experimental. Gameplay still has performance and
+This PC build v1.0.7 requires USA game v5.5.2. It remains experimental. Gameplay still has performance and
 rendering limitations; a steady 60 FPS is not established.
 
 The local v1.0.6 performance update enables the tested renderer cache defaults

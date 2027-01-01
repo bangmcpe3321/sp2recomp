@@ -440,7 +440,9 @@ bool default_unwritten_inputs(const std::vector<uint32_t>& in, uint32_t location
             auto p = ptr.find(w[1]);
             if (p == ptr.end() || !private_ptr.count(p->second.second)) return false;
             w[1] = patched[w[2]] = private_ptr[p->second.second];
-        } else {
+        } else if (n.op == 62 || n.op == 63 || n.op == 57 || n.op == 12 || n.op == 83 || n.op == 67) {
+            // Only these opcodes can make other_pointer_use(..., false) true.
+            // Arithmetic instructions cannot escape a patched pointer.
             for (auto& [id, type] : patched)
                 if (other_pointer_use(w.data(), n.op, n.len, id, false)) return false;
         }

@@ -11,15 +11,45 @@
 #include "descriptor_input_memo.h"
 #include "prepared_buffer_bindings.h"
 #include "cpu_upload_revalidation.h"
+#include "nvn_alpha_test.h"
+#include "nvn_fast6_eds3.h"  // [FAST6-EDS3]
+
+namespace nx::nvn::replay {
+extern bool g_dynamic_state_dirty;
+}
 
 namespace nx::nvn {
+
+namespace {
+uint64_t g_uub_noop_skips = 0;
+uint64_t g_uub_noop_bytes = 0;
+uint64_t g_uub_changed = 0;
+
+bool uub_noop_skip_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("NX_UUB_NOOP_SKIP");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    return on;
+}
+}  // namespace
+
+void uub_noop_log() {
+    if (g_uub_noop_skips || g_uub_changed) {
+        log("nvn: uub noop skip: %llu skipped (%.2f MiB), %llu changed",
+            (unsigned long long)g_uub_noop_skips,
+            double(g_uub_noop_bytes) / double(1024ULL << 10),
+            (unsigned long long)g_uub_changed);
+        g_uub_noop_skips = g_uub_noop_bytes = g_uub_changed = 0;
+    }
+}
 
 using namespace replay;
 
 void draw_command(VkCommandBuffer cb, const Cmd& c, const CmdList& list, const Targets& targets) {
     CpuReplayScope cpu_scope(CpuReplayStage::StateCommands);
     State& s = g_state;
-    if(c.op==Cmd::DispatchCompute||c.op==Cmd::UpdateUniformBuffer||c.op==Cmd::ReportCounter||c.op==Cmd::ResetCounter)descriptor_input_barrier();
+    if(c.op==Cmd::DispatchCompute||c.op==Cmd::ReportCounter||c.op==Cmd::ResetCounter)descriptor_input_barrier();
     auto blob = [&](size_t size) -> const uint8_t* {
         return c.blob < list.blobs.size() && list.blobs[c.blob].size() >= size ? list.blobs[c.blob].data() : nullptr;
     };
@@ -41,8 +71,12 @@ void draw_command(VkCommandBuffer cb, const Cmd& c, const CmdList& list, const T
             s.depth_near = c.f[0], s.depth_far = c.f[1];
             break;
         case Cmd::BindProgram:
-            if(s.program!=c.a[0])prepared_buffer_bindings_changed();
-            s.program=c.a[0];break;
+            if (s.program != c.a[0]) {
+                prepared_buffer_bindings_changed();
+                g_eds3_dirty_mask |= EDS3_DIRTY_VI;
+            }
+            s.program = c.a[0];
+            break;
         case Cmd::BindUniformBuffer:
             if (c.i[0] >= 0 && c.i[0] < kStages && c.i[1] >= 0 && c.i[1] < 18) prepared_buffer_bind_range(s.uniforms[c.i[0]][c.i[1]],c.a[0],c.a[1]);
             break;
@@ -78,34 +112,87 @@ void draw_command(VkCommandBuffer cb, const Cmd& c, const CmdList& list, const T
         case Cmd::SetTexturePool: s.texture_pool = c.a[0]; break;
         case Cmd::SetSamplerPool: s.sampler_pool = c.a[0]; break;
         case Cmd::BindVertexAttribs:
-            if (auto* p = blob(c.n * sizeof(VertexAttrib)))
-                s.attribs.assign(reinterpret_cast<const VertexAttrib*>(p), reinterpret_cast<const VertexAttrib*>(p) + c.n);
+            if (auto* p = blob(c.n * sizeof(VertexAttrib))) {
+                const size_t bytes = c.n * sizeof(VertexAttrib);
+                if (s.attribs.size() != c.n || (bytes && std::memcmp(s.attribs.data(), p, bytes) != 0)) {
+                    s.attribs.resize(c.n);
+                    if (bytes) std::memcpy(s.attribs.data(), p, bytes);
+                    g_eds3_dirty_mask |= EDS3_DIRTY_VI;
+                }
+            }
             break;
         case Cmd::BindVertexStreams:
-            if (auto* p = blob(c.n * sizeof(VertexStream)))
-                s.streams.assign(reinterpret_cast<const VertexStream*>(p), reinterpret_cast<const VertexStream*>(p) + c.n);
+            if (auto* p = blob(c.n * sizeof(VertexStream))) {
+                const size_t bytes = c.n * sizeof(VertexStream);
+                if (s.streams.size() != c.n || (bytes && std::memcmp(s.streams.data(), p, bytes) != 0)) {
+                    s.streams.resize(c.n);
+                    if (bytes) std::memcpy(s.streams.data(), p, bytes);
+                    g_eds3_dirty_mask |= EDS3_DIRTY_VI;
+                }
+            }
             break;
         case Cmd::BindBlendState:
             if (auto* p = blob(sizeof(BlendTarget))) {
                 BlendTarget b;
                 std::memcpy(&b, p, sizeof b);
-                if (b.target < 8) s.blend[b.target] = b;
+                if (b.target < 8 && std::memcmp(&s.blend[b.target], &b, sizeof b) != 0) {
+                    s.blend[b.target] = b;
+                    g_eds3_dirty_mask |= EDS3_DIRTY_BLEND;
+                }
             }
             break;
         case Cmd::BindColorState:
-            if (auto* p = blob(sizeof(ColorStateInfo))) std::memcpy(&s.color, p, sizeof s.color);
+            if (auto* p = blob(sizeof(ColorStateInfo))) {
+                if (std::memcmp(&s.color, p, sizeof s.color) != 0) {
+                    std::memcpy(&s.color, p, sizeof s.color);
+                    g_eds3_dirty_mask |= EDS3_DIRTY_BLEND;
+                }
+            }
             break;
         case Cmd::BindChannelMaskState:
-            if (auto* p = blob(sizeof(ChannelMaskInfo))) std::memcpy(&s.mask, p, sizeof s.mask);
+            if (auto* p = blob(sizeof(ChannelMaskInfo))) {
+                if (std::memcmp(&s.mask, p, sizeof s.mask) != 0) {
+                    std::memcpy(&s.mask, p, sizeof s.mask);
+                    g_eds3_dirty_mask |= EDS3_DIRTY_BLEND;
+                }
+            }
             break;
         case Cmd::BindDepthStencilState:
-            if (auto* p = blob(sizeof(DepthStencilInfo))) std::memcpy(&s.depth, p, sizeof s.depth);
+            if (auto* p = blob(sizeof(DepthStencilInfo))) {
+                if (std::memcmp(&s.depth, p, sizeof s.depth) != 0) {
+                    std::memcpy(&s.depth, p, sizeof s.depth);
+                    g_dynamic_state_dirty = true;
+                }
+            }
             break;
         case Cmd::BindPolygonState:
-            if (auto* p = blob(sizeof(PolygonInfo))) std::memcpy(&s.polygon, p, sizeof s.polygon);
+            if (auto* p = blob(sizeof(PolygonInfo))) {
+                if (std::memcmp(&s.polygon, p, sizeof s.polygon) != 0) {
+                    std::memcpy(&s.polygon, p, sizeof s.polygon);
+                    g_eds3_dirty_mask |= EDS3_DIRTY_POLY;
+                }
+            }
             break;
-        case Cmd::BindMultisampleState: s.alpha_to_coverage = c.n != 0; break;
-        case Cmd::SetBlendColor: std::memcpy(s.blend_color, c.f, sizeof s.blend_color); break;
+        case Cmd::BindMultisampleState: {
+            const bool a2c = c.n != 0;
+            if (s.alpha_to_coverage != a2c) {
+                s.alpha_to_coverage = a2c;
+                g_eds3_dirty_mask |= EDS3_DIRTY_A2C;
+            }
+            break;
+        }
+        case Cmd::SetBlendColor:
+            if (std::memcmp(s.blend_color, c.f, sizeof s.blend_color) != 0) {
+                std::memcpy(s.blend_color, c.f, sizeof s.blend_color);
+                g_dynamic_state_dirty = true;
+            }
+            break;
+        case Cmd::SetAlphaRef:
+            if(std::memcmp(&g_alpha_ref,c.f,4)){
+                prepared_buffer_bindings_changed();descriptor_input_barrier();
+                std::memcpy(&g_alpha_ref,c.f,4);
+            }
+            break;
         case Cmd::UpdateUniformBuffer: {  // (buffer address, size, offset, data): written in order, like the GPU
             uint64_t off = c.a[2];
             // NX_TRACE_UUB=<first draw>: logs 40 updates from that draw on.
@@ -122,11 +209,27 @@ void draw_command(VkCommandBuffer cb, const Cmd& c, const CmdList& list, const T
             }
             if (c.blob < list.blobs.size())
                 if (uint8_t* p = const_cast<uint8_t*>(guest_bytes(c.a[0] + off))) {
-                    std::memcpy(p, list.blobs[c.blob].data(), list.blobs[c.blob].size());
-                    if(cpu_upload_revalidation_on()&&!written_overlaps(p,list.blobs[c.blob].size()))
-                        dedup_cpu_invalidate(p,list.blobs[c.blob].size());
-                    else dedup_invalidate(p, list.blobs[c.blob].size());
-                    written_cpu_write(p, list.blobs[c.blob].size());
+                    const auto& b = list.blobs[c.blob];
+                    const size_t sz = b.size();
+                    if (uub_noop_skip_on()) {
+                        if (sz == 0) break;
+                        if (!written_overlaps(p, sz) && std::memcmp(p, b.data(), sz) == 0) {
+                            g_uub_noop_skips++;
+                            g_uub_noop_bytes += sz;
+                            break;
+                        }
+                        g_uub_changed++;
+                        std::memcpy(p, b.data(), sz);
+                        dedup_invalidate(p, sz);
+                        written_cpu_write(p, sz);
+                    } else {
+                        std::memcpy(p, b.data(), sz);
+                        if (cpu_upload_revalidation_on() && !written_overlaps(p, sz))
+                            dedup_cpu_invalidate(p, sz);
+                        else
+                            dedup_invalidate(p, sz);
+                        written_cpu_write(p, sz);
+                    }
                 }
             break;
         }
@@ -150,7 +253,12 @@ void draw_command(VkCommandBuffer cb, const Cmd& c, const CmdList& list, const T
         }
         case Cmd::DrawArrays: draw_call(cb, targets, c.n, false, c); break;
         case Cmd::DrawElements: draw_call(cb, targets, c.n, true, c); break;
-        default: raster_command(c); break;
+        default:
+            if (raster_command(c)) {
+                g_dynamic_state_dirty = true;
+                g_eds3_dirty_mask |= EDS3_DIRTY_POLY;
+            }
+            break;
     }
 }
 

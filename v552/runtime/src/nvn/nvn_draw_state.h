@@ -123,8 +123,9 @@ bool written_overlaps(const uint8_t* p, uint64_t size);
 void written_count_bind();
 bool written_indirect(VkCommandBuffer cb, const uint8_t* p);  // vkCmdDispatchIndirect when a dispatch wrote {x, y, z}
 // A draw's vertex buffers (the streams `vs` reads) and index buffer; false: its indices are not in guest memory.
-struct DrawInputs {
-    Upload vertex[15], index;
+ struct DrawInputs {
+     Upload vertex[15], index;
+     uint64_t vertex_bytes[15]{}, index_bytes=0; // actual uploaded slices, not guest declarations
     uint32_t used = 0;  // bit s: stream s
     VkIndexType index_type = VK_INDEX_TYPE_UINT16;
 };
@@ -156,11 +157,25 @@ struct DrawTextures {
     std::vector<ResolvedTexture> resolved;
 };
 extern DrawTextures g_textures;  // filled by gather_textures, read by build_sets and the traces of the same draw
+// Read-only, current draw only, after bind_sets. Null image means the actual dummy.
+bool bound_texture_observation(size_t,const ShaderInfo*,uint32_t,uint32_t,GpuImage*&,VkDescriptorImageInfo&);
+bool copied_buffer_observation(uint32_t,uint32_t,VkDescriptorBufferInfo&); // before bind_sets; no reused metadata
 enum : uint32_t { kNeedBreak = 1, kSampledPending = 2 };
 uint32_t gather_textures(const ProgramLayout& layout);
 void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shaders, const ProgramLayout& layout);
+// Current draw's copied descriptor, including dynamic offset. Call before
+// bind_sets compacts write metadata. Reused/already bound sets fail closed.
+bool copied_uniform_upload(const ShaderInfo*,unsigned slot,uint64_t bytes,VkDescriptorBufferInfo&);
 // vkUpdateDescriptorSets for what build_sets made, then the sets bound at `point`.
-void bind_sets(VkCommandBuffer cb, VkPipelineBindPoint point, const ProgramLayout& layout);
+ void bind_sets(VkCommandBuffer cb, VkPipelineBindPoint point, const ProgramLayout& layout);
+ // Rebind only the immediately bound draw's actual sets/offsets, without
+ // rebuilding, updating, or reading compacted descriptor write metadata.
+ struct BoundDrawSets {
+     VkDescriptorSet sets[4]{};uint32_t offsets[64]{},count=0;
+     VkPipelineLayout layout{};VkCommandBuffer cb{};
+ };
+ bool bound_draw_sets(VkCommandBuffer,const ProgramLayout&,BoundDrawSets&);
+ void rebind_draw_sets(const BoundDrawSets&);
 Upload zero_stream();  // 64-byte constant stream: (0,0,0,1) at vertex binding 15
 // draw_inputs, with 16- and 32-bit indices through dedup_upload.
 bool draw_inputs_shared(VkCommandBuffer cb, const ShaderInfo* vs, bool indexed, const Cmd& c, DrawInputs& in);

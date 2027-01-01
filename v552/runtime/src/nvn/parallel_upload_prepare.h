@@ -40,11 +40,11 @@ enum class UploadPreparePath {Serial,Parallel,Busy,Unavailable};
 class ParallelUploadPreparer {
     struct Job {
         uint8_t* dst=nullptr;const uint8_t* src=nullptr;size_t payload=0,padded=0;
-        std::array<size_t,4> cuts{};uint64_t generation=0;
+        std::array<size_t,8> cuts{};uint64_t generation=0;
     } job_;
     std::mutex submit_,mutex_;
     std::condition_variable ready_,done_;
-    std::array<std::thread,2> threads_;
+    std::array<std::thread,6> threads_;
     unsigned workers_=0,completed_=0;size_t minimum_=0;bool stopping_=false;
     static void part(const Job& j,size_t begin,size_t end){
         const size_t copied_end=std::min(end,j.payload);
@@ -71,7 +71,7 @@ class ParallelUploadPreparer {
     }
 public:
     template<class Start>
-    ParallelUploadPreparer(unsigned workers,size_t minimum,Start start):workers_(std::min(workers,2u)),minimum_(minimum){
+    ParallelUploadPreparer(unsigned workers,size_t minimum,Start start):workers_(std::min(workers,6u)),minimum_(minimum){
         try{for(unsigned n=0;n<workers_;++n)threads_[n]=start([this,n]{worker(n);});}
         catch(...){stop();workers_=0;} // partial thread creation must join already-started workers
     }
@@ -118,8 +118,8 @@ inline ParallelUploadCounters g_parallel_upload_counters;
 inline ParallelUploadPreparer* parallel_upload_preparer(){
     static std::unique_ptr<ParallelUploadPreparer> pool=[](){
         try{
-            const unsigned hc=std::thread::hardware_concurrency();unsigned count=hc>=4?2:hc>=2?1:0;
-            const char* e=std::getenv("NX_UPLOAD_PREP_WORKERS");if(e&&e[0]>='1'&&e[0]<='2'&&!e[1])count=std::min(count,unsigned(e[0]-'0'));
+            const unsigned hc=std::thread::hardware_concurrency();unsigned count=hc>=8?6:hc>=4?std::min(hc,6u):hc>=2?1:0;
+            const char* e=std::getenv("NX_UPLOAD_PREP_WORKERS");if(e&&e[0]>='1'&&e[0]<='6'&&!e[1])count=std::min(count,unsigned(e[0]-'0'));
             return std::make_unique<ParallelUploadPreparer>(count,parallel_upload_minimum());
         }catch(...){return std::unique_ptr<ParallelUploadPreparer>{};} // allocation/CV setup also falls back
     }();

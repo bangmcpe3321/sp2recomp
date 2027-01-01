@@ -11,6 +11,7 @@
 #include <cstring>
 
 #include "nvn.h"
+#include "handle_invalidation.h"
 
 namespace nx::nvn {
 
@@ -88,7 +89,10 @@ void register_info(uint64_t pool, uint32_t id, const SamplerInfo& info) {
         // one it replaces (re-registering the same sampler every frame records nothing).
         SamplerSlot before;
         if (auto it = d->samplers.find(id); it != d->samplers.end()) before.has = true, before.info = it->second;
-        if (!before.has || std::memcmp(&before.info, &info, sizeof info) != 0) note_sampler_change(pool, id, before);
+        if (!before.has || std::memcmp(&before.info, &info, sizeof info) != 0) {
+            note_sampler_change(pool, id, before);
+            handle_inv_push(HandleInvalidation::SamplerSlot, pool, id, current_epoch());
+        }
         d->samplers[id] = info;
     }
 }

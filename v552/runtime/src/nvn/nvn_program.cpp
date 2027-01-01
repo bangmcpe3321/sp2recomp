@@ -5,14 +5,18 @@
 //
 // nvnProgramSetShaders(NVNprogram*, int count, const NVNshaderData*): {NVNbufferAddress code; const void* control}
 // per stage (0x10 bytes); the Ext variant's entries have a third, zero word (0x18 bytes).
+#include <atomic>
 #include <cstdlib>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "nvn.h"
 #include "nvn_shaders.h"
 
 namespace nx::nvn {
+
+void gpl_prewarm_enqueue_program(const std::vector<const ShaderInfo*>& stages);
 
 namespace {
 
@@ -24,6 +28,24 @@ struct Program : Object {
     bool complete = false;
     std::string missing_fragments; // provenance for opt-in occlusion diagnostics, not a replacement shader
 };
+
+std::mutex g_prog_map_mu;
+std::unordered_map<uint64_t, Program*> g_prog_map;
+
+std::atomic<uint64_t> g_program_cache_epoch{1};
+struct ProgramCacheEntry {
+    uint64_t program = 0;
+    uint64_t epoch = 0;
+    uint64_t shader_gen = 0;
+    bool complete = false;
+    std::shared_ptr<const std::vector<const ShaderInfo*>> shaders;
+};
+constexpr size_t kProgramCacheSize = 2048;
+thread_local ProgramCacheEntry t_program_cache[kProgramCacheSize];
+
+inline size_t program_cache_slot(uint64_t program) {
+    return size_t(((program * 0x9E3779B97F4A7C15ull) >> 53) & (kProgramCacheSize - 1));
+}
 
 // Called under the program lock. Published ShaderInfos and stage lists are
 // immutable, so a render already in flight keeps its original snapshot safely.
@@ -50,14 +72,28 @@ void refresh(Program& p) {
     p.complete = !pending;
     p.shaders = std::move(stages);
     p.generation = generation;
+    if (p.complete && p.shaders && !p.shaders->empty()) {
+        gpl_prewarm_enqueue_program(*p.shaders);
+    }
 }
 
 void ProgramInitialize(CPU& c) {  // NVNboolean (NVNprogram*, NVNdevice*)
-    make<Program>(c.x[0]);
+    Program* p = &make<Program>(c.x[0]);
+    {
+        std::lock_guard lk(g_prog_map_mu);
+        g_prog_map[c.x[0]] = p;
+    }
     c.x[0] = 1;
 }
 
-void ProgramFinalize(CPU& c) { destroy(c.x[0]); }
+void ProgramFinalize(CPU& c) {
+    {
+        std::lock_guard lk(g_prog_map_mu);
+        g_prog_map.erase(c.x[0]);
+    }
+    destroy(c.x[0]);
+    g_program_cache_epoch.fetch_add(1, std::memory_order_release);
+}
 
 void set_shaders(CPU& c, size_t stride) {
     std::vector<const ShaderInfo*> shaders;
@@ -91,12 +127,20 @@ void set_shaders(CPU& c, size_t stride) {
         for (const ShaderInfo* s : shaders) if (s) line += " " + s->hash;
         log("nvn: program %llx set:%s", (unsigned long long)c.x[0], line.c_str());
     }
+    bool changed = true;
     if (auto* p = get<Program>(c.x[0])) {
         std::lock_guard guard(p->lock);
-        p->requested = std::move(shaders);
-        p->complete = false;
-        p->generation = uint64_t(-1);
-        refresh(*p);
+        if (p->complete && p->requested == shaders) {
+            changed = false;
+        } else {
+            p->requested = std::move(shaders);
+            p->complete = false;
+            p->generation = uint64_t(-1);
+            refresh(*p);
+        }
+    }
+    if (changed) {
+        g_program_cache_epoch.fetch_add(1, std::memory_order_release);
     }
     c.x[0] = 1;
 }
@@ -108,10 +152,28 @@ void ProgramSetShadersExt(CPU& c) { set_shaders(c, 0x18); }
 
 std::shared_ptr<const std::vector<const ShaderInfo*>> program_shaders(uint64_t program) {
     CpuReplayScope detail_scope(CpuReplayStage::ProgramLookup);
-    auto* p = get<Program>(program);
+    if (!program) return {};
+    const uint64_t epoch = g_program_cache_epoch.load(std::memory_order_acquire);
+    ProgramCacheEntry& entry = t_program_cache[program_cache_slot(program)];
+    if (entry.epoch == epoch && entry.program == program) {
+        if (entry.complete) return entry.shaders;
+        if (entry.shader_gen == shader_generation()) return entry.shaders;
+    }
+    Program* p = nullptr;
+    {
+        std::lock_guard lk(g_prog_map_mu);
+        auto it = g_prog_map.find(program);
+        if (it != g_prog_map.end()) p = it->second;
+    }
+    if (!p) p = get<Program>(program);
     if (!p) return {};
     std::lock_guard guard(p->lock);
     refresh(*p);
+    entry.program = program;
+    entry.epoch = epoch;
+    entry.shader_gen = p->generation;
+    entry.complete = p->complete;
+    entry.shaders = p->shaders;
     return p->shaders;
 }
 

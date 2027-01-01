@@ -10,6 +10,7 @@
 
 #include "nvn.h"
 #include "platform.h"
+#include "handle_invalidation.h"
 
 namespace nx::nvn {
 
@@ -22,9 +23,54 @@ namespace {
 std::mutex g_gpu_lock;
 std::map<uint64_t, MemoryPool*> g_pools_by_gpu;  // gpu start -> pool
 std::atomic<uint64_t> g_pools_generation{1};     // bumped with every change of the map, under g_gpu_lock
+std::atomic<uint64_t> g_pool_struct_epoch{1};    // bumped on every structural pool/texture mutation
 uint64_t g_gpu_next = 0x100000000ull;  // NVN GPU addresses are 40-bit; keep 0 and low values invalid
 
+constexpr size_t kHandleInvRingSize = 1024;
+HandleInvalidation g_handle_inv_ring[kHandleInvRingSize]{};
+uint64_t g_handle_inv_seq = 0;
+
 }  // namespace
+
+void handle_inv_push(HandleInvalidation::Kind kind, uint64_t a, uint32_t b, uint64_t epoch) {
+    g_handle_inv_ring[g_handle_inv_seq & (kHandleInvRingSize - 1)] = {kind, a, b, epoch};
+    ++g_handle_inv_seq;
+}
+
+bool handle_inv_drain(uint64_t& last_seq, uint64_t up_to_mark, HandleInvalidation* out, size_t max_out, size_t& count) {
+    std::shared_lock lk(objects_lock());
+    const uint64_t cur = g_handle_inv_seq;
+    if (cur < last_seq) {
+        last_seq = cur;
+        count = 0;
+        return false;
+    }
+    if (cur - last_seq > kHandleInvRingSize) {
+        uint64_t seq = cur - kHandleInvRingSize;
+        while (seq < cur && g_handle_inv_ring[seq & (kHandleInvRingSize - 1)].epoch <= up_to_mark) ++seq;
+        last_seq = seq;
+        count = 0;
+        return false;
+    }
+    uint64_t seq = last_seq;
+    count = 0;
+    while (seq < cur) {
+        const auto& e = g_handle_inv_ring[seq & (kHandleInvRingSize - 1)];
+        if (e.epoch > up_to_mark) break;
+        if (count >= max_out) {
+            while (seq < cur && g_handle_inv_ring[seq & (kHandleInvRingSize - 1)].epoch <= up_to_mark) ++seq;
+            last_seq = seq;
+            count = 0;
+            return false;
+        }
+        out[count++] = e;
+        ++seq;
+    }
+    last_seq = seq;
+    return true;
+}
+
+uint64_t pool_struct_epoch() { return g_pool_struct_epoch.load(std::memory_order_acquire); }
 
 uint64_t gpu_alloc(uint64_t size) {
     std::lock_guard lk(g_gpu_lock);
@@ -51,24 +97,48 @@ bool pool_storage_live(uint64_t memory) {
     return false;
 }
 
-// Asked for every buffer a replayed draw binds, mostly in the same few pools: each thread keeps the last ranges it
-// found, good until a pool is registered or unregistered (a pool's address and size are final when it registers).
+// Asked for every buffer a replayed draw binds: each thread caches a flat sorted snapshot of the live pool map
+// rebuilt only when g_pools_generation changes, plus a 1-slot last-hit fast path (100% lock-free on steady state).
 MemoryPool* pool_at_gpu(uint64_t gpu, uint64_t* offset) {
-    thread_local struct { uint64_t generation, start, size; MemoryPool* pool; } hits[8] = {};
-    thread_local uint32_t next = 0;
-    uint64_t generation = g_pools_generation.load(std::memory_order_acquire);
-    for (const auto& h : hits)
-        if (h.generation == generation && gpu - h.start < h.size) {
-            if (offset) *offset = gpu - h.start;
-            return h.pool;
+    struct PoolSpan { uint64_t start, size; MemoryPool* pool; };
+    thread_local uint64_t tls_gen = 0;
+    thread_local PoolSpan tls_last{0, 0, nullptr};
+    thread_local std::vector<PoolSpan> tls_spans;
+    const uint64_t generation = g_pools_generation.load(std::memory_order_acquire);
+    if (tls_gen == generation) {
+        if (tls_last.pool && gpu - tls_last.start < tls_last.size) {
+            if (offset) *offset = gpu - tls_last.start;
+            return tls_last.pool;
         }
+        size_t lo = 0, hi = tls_spans.size();
+        while (lo < hi) {
+            const size_t mid = lo + ((hi - lo) >> 1);
+            if (tls_spans[mid].start <= gpu) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo > 0) {
+            const PoolSpan& s = tls_spans[lo - 1];
+            if (gpu - s.start < s.size) {
+                tls_last = s;
+                if (offset) *offset = gpu - s.start;
+                return s.pool;
+            }
+        }
+        return nullptr;
+    }
     std::lock_guard lk(g_gpu_lock);
+    const uint64_t locked_gen = g_pools_generation.load(std::memory_order_relaxed);
+    tls_spans.clear();
+    tls_spans.reserve(g_pools_by_gpu.size());
+    for (const auto& [start, pool] : g_pools_by_gpu) tls_spans.push_back({start, pool->size, pool});
+    tls_gen = locked_gen;
+    tls_last = {0, 0, nullptr};
     auto it = g_pools_by_gpu.upper_bound(gpu);
     if (it == g_pools_by_gpu.begin()) return nullptr;
     --it;
     MemoryPool* p = it->second;
     if (gpu - p->gpu >= p->size) return nullptr;
-    hits[next++ & 7] = {g_pools_generation.load(std::memory_order_relaxed), p->gpu, p->size, p};
+    tls_last = {p->gpu, p->size, p};
     if (offset) *offset = gpu - p->gpu;
     return p;
 }
@@ -346,6 +416,8 @@ void TextureInitialize(CPU& c) {  // NVNboolean (NVNtexture*, const NVNtextureBu
     std::unique_ptr<Texture> fresh = old ? nullptr : std::make_unique<Texture>();
     if (old) {
         std::lock_guard lk(objects_lock());
+        g_pool_struct_epoch.fetch_add(1, std::memory_order_release);
+        handle_inv_push(HandleInvalidation::TextureObj, guest, 0, current_epoch());
         keep_for_slots(guest);
         hand_image_to_snapshots(guest);
     }
@@ -430,7 +502,9 @@ void TextureInitialize(CPU& c) {  // NVNboolean (NVNtexture*, const NVNtextureBu
             t.swizzle[2], t.swizzle[3]);
     if (!old) {
         std::lock_guard lk(objects_lock());
+        g_pool_struct_epoch.fetch_add(1, std::memory_order_release);
         note_replaced(guest);
+        handle_inv_push(HandleInvalidation::TextureObj, guest, 0, current_epoch());
         keep_for_slots(guest);
         hand_image_to_snapshots(guest);
         pool_textures()[t.pool].insert(guest);
@@ -499,6 +573,8 @@ void expire_kept() {
         if (t && (sampled ? std::max(since, sampled) + 2'000'000'000ull : since + 250'000'000ull) > now) break;
         g_kept_order.pop_front();
         if (!t) continue;
+        g_pool_struct_epoch.fetch_add(1, std::memory_order_release);
+        handle_inv_push(HandleInvalidation::TextureObj, key, 0, current_epoch());
         g_registered.erase(key);
         for (auto& [pool, set] : pool_textures()) set.erase(key);
         defer_object(std::move(o->second));
@@ -514,7 +590,9 @@ void TextureFinalize(CPU& c) {
     static const bool old = texture_race_old();
     {
         std::lock_guard lk(objects_lock());
+        g_pool_struct_epoch.fetch_add(1, std::memory_order_release);
         note_replaced(guest);  // a replay in flight keeps resolving it (#55)
+        handle_inv_push(HandleInvalidation::TextureObj, guest, 0, current_epoch());
         hand_image_to_snapshots(guest);
         uint64_t kept = keep_for_slots(guest);
         for (auto& [pool, set] : pool_textures()) set.erase(guest);
@@ -599,7 +677,9 @@ uint64_t make_snapshot(uint64_t guest, uint64_t descriptor) {  // under objects_
 void drop_snapshot(uint64_t key) {  // under objects_lock
     auto o = objects().find(key);
     if (o == objects().end()) return;
+    g_pool_struct_epoch.fetch_add(1, std::memory_order_release);
     note_replaced(key);  // a replay in flight may resolve the slot to this copy (pool_entry_at, DEBUG.md #63)
+    handle_inv_push(HandleInvalidation::TextureObj, key, 0, current_epoch());
     defer_object(std::move(o->second));
     objects().erase(o);
 }
@@ -642,7 +722,11 @@ void release_kept(uint64_t key) {
         }
     g_registered.erase(key);
     for (auto& [pool, set] : pool_textures()) set.erase(key);
-    if (auto o = objects().find(key); o != objects().end()) defer_object(std::move(o->second)), objects().erase(o);
+    if (auto o = objects().find(key); o != objects().end()) {
+        g_pool_struct_epoch.fetch_add(1, std::memory_order_release);
+        handle_inv_push(HandleInvalidation::TextureObj, key, 0, current_epoch());
+        defer_object(std::move(o->second)), objects().erase(o);
+    }
     g_released_kept++;
 }
 
@@ -731,6 +815,8 @@ void release_pool_snapshots_locked(uint64_t pool) {  // under objects_lock
 // NVNboolean nvn{Texture,Sampler}PoolInitialize(pool, const NVNmemoryPool*, ptrdiff_t offset, int numDescriptors)
 void DescriptorPoolInitialize(CPU& c) {
     std::lock_guard lk(objects_lock());
+    g_pool_struct_epoch.fetch_add(1, std::memory_order_release);
+    handle_inv_push(HandleInvalidation::PoolAll, c.x[0], 0, current_epoch());
     release_pool_snapshots_locked(c.x[0]);
     auto& slot = objects()[c.x[0]];
     if (slot) defer_object(std::move(slot));
@@ -744,6 +830,8 @@ void DescriptorPoolInitialize(CPU& c) {
 
 void DescriptorPoolFinalize(CPU& c) {
     std::lock_guard lk(objects_lock());
+    g_pool_struct_epoch.fetch_add(1, std::memory_order_release);
+    handle_inv_push(HandleInvalidation::PoolAll, c.x[0], 0, current_epoch());
     release_pool_snapshots_locked(c.x[0]);
     auto it = objects().find(c.x[0]);  // not destroy(): it would take objects_lock again
     if (it != objects().end()) {
@@ -774,12 +862,14 @@ void TexturePoolRegister(CPU& c) {
         if (auto* t = get<Texture>(c.x[2])) t->pool_swizzle = v.swizzle;
     if (auto* d = get<DescriptorPool>(c.x[0])) {
         std::lock_guard lk(objects_lock());
+        g_pool_struct_epoch.fetch_add(1, std::memory_order_release);
         uint32_t id = uint32_t(c.x[1]);
         PoolEntry before;  // what a replay in flight still has to see in this slot (nvn_incarnation.cpp)
         if (auto it = d->textures.find(id); it != d->textures.end()) before.has = true, before.texture = it->second;
         if (auto it = d->snapshots.find(id); it != d->snapshots.end()) before.snapshot = it->second;
         if (auto it = d->views.find(id); it != d->views.end()) before.has_view = true, before.view = it->second;
         note_pool_change(c.x[0], id, before);
+        handle_inv_push(HandleInvalidation::TexSlot, c.x[0], id, current_epoch());
         uint64_t old = before.texture;
         d->textures[id] = c.x[2];
         if (auto s = d->snapshots.find(uint32_t(c.x[1])); s != d->snapshots.end()) drop_snapshot(s->second);

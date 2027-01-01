@@ -1,0 +1,12 @@
+[package]
+name = "sp2-tools"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Zero-dependency native Rust CLI for Splatoon 2 v5.5.2 binary asset tools (SP2PIPE1, Yaz0, SARC, MSBT, Tegra X1 swizzle)."
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+strip = "symbols"

@@ -214,6 +214,69 @@
   },
   "settings": [
     {
+      "id": "frame-gen",
+      "label": "AMD FSR 3.1 Hybrid Frame Gen (2x)",
+      "group": "Display",
+      "in": "args",
+      "help": "Enables AMD FSR 3.1 hybrid optical-flow 2x frame generation for smoother motion. Default: On.",
+      "choices": [
+        {
+          "label": "On (default)",
+          "args": [
+            "--frame-gen=on"
+          ]
+        },
+        {
+          "label": "Off",
+          "args": [
+            "--frame-gen=off"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "display",
+      "label": "Display Profile (Docked 1080p / Handheld 720p)",
+      "group": "Display",
+      "in": "args",
+      "help": "Selects the game's Docked 1080p or Handheld 720p display profile. Default: Docked 1080p.",
+      "choices": [
+        {
+          "label": "Docked 1080p (default)",
+          "args": [
+            "--display=docked"
+          ]
+        },
+        {
+          "label": "Handheld 720p",
+          "args": [
+            "--display=handheld"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "multicore",
+      "label": "Multi-Core Async Replay + Present",
+      "group": "Display",
+      "in": "args",
+      "help": "Runs command replay, deferred snapshots, and presentation on dedicated threads. Default: On.",
+      "choices": [
+        {
+          "label": "On (default)",
+          "args": [
+            "--multicore=on"
+          ]
+        },
+        {
+          "label": "Off",
+          "args": [
+            "--multicore=off"
+          ]
+        }
+      ]
+    },
+    {
       "id": "render-mode",
       "label": "Internal rendering",
       "group": "Display",
@@ -467,6 +530,12 @@
           "args": [
             "--language=ru"
           ]
+        },
+        {
+          "label": "Tiếng Việt",
+          "args": [
+            "--language=vi"
+          ]
         }
       ]
     },
@@ -591,24 +660,48 @@
       ]
     },
     {
+      "id": "discord-presence",
+      "label": "Discord Rich Presence",
+      "group": "General",
+      "in": "args",
+      "help": "Share that you are playing and elapsed session time with Discord desktop. Requires a configured project application ID and Discord activity sharing. Does not show stage names or enable join invites. Restart required.",
+      "choices": [
+        {"label": "Off", "args": ["--discord-presence=0"]},
+        {"label": "On", "args": ["--discord-presence=1"]}
+      ]
+    },
+    {
       "id": "mouse-gyro",
-      "label": "Mouse aiming",
+      "label": "Mouse Gyro (Z-Up)",
       "group": "Controls",
       "in": "args",
-      "help": "Uses the mouse for gyro aiming.",
+      "help": "Uses the mouse for Z-Up gyro aiming. Default: On.",
       "choices": [
         {
-          "label": "Off",
+          "label": "On (default)",
           "args": [
-            "--mouse-gyro=0"
+            "--mouse-gyro=on"
           ]
         },
         {
-          "label": "On",
+          "label": "Off",
           "args": [
-            "--mouse-gyro=1"
+            "--mouse-gyro=off"
           ]
         }
+      ]
+    },
+    {
+      "id": "button-prompts",
+      "label": "Button prompts",
+      "group": "Controls",
+      "in": "args",
+      "help": "Choose in-game controller or keyboard & mouse button icons. Applies on next launch.",
+      "choices": [
+        { "label": "Switch (default)", "args": ["--prompts=switch"] },
+        { "label": "Keyboard & Mouse", "args": ["--prompts=kbm"] },
+        { "label": "Xbox", "args": ["--prompts=xbox"] },
+        { "label": "PlayStation", "args": ["--prompts=ps"] }
       ]
     },
     {

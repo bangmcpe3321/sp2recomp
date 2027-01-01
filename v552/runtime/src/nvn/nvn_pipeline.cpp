@@ -3,35 +3,60 @@
 #include "pipeline_lru.h"
 #include "nvn_shader_input_key.h"
 #include "shader_module_cache.h"
+#include "nvn_alpha_test.h"
 // Pipelines and sampled resources (nvn_pipeline.h). Native shader modules have
 // a bounded LRU; their small stable variant identities survive native eviction.
 #include <algorithm>
 #include <array>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <nx/runtime.h>  // PATCH-PIPE-DIFF (nx::g_frame)
 #include <map>
+#include <mutex>
+#include <optional>
 #include <set>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include "nvn_pipeline.h"
 #include "nvn_pipeline_key.h"
 #include "pipeline_preparation.h"
 #include "pipeline_key_memo.h"
 #include "nvn_pipeline_library.h"
+#include "nvn_pipeline_dynamic.h"
+#include "nvn_fast6_eds3.h"  // [FAST6-EDS3]
+#include "nvn_write_watch.h"
 #include "nvn_draw_state.h"  // PATCH-STUDIO-SIG: replay::DrawTextures / g_textures / g_state
 #include "nvn_stats.h"
 #include "platform.h"
 
 namespace nx::nvn {
+void invalidate_resolved_textures();
+void invalidate_resolved_texture(uint64_t texture);
+void invalidate_resolved_texture_image(const GpuImage* img);
+GpuImage* image_of_known(uint64_t guest, Texture* t);
 // PATCH-PIPELINE-COUNT
 std::atomic<uint64_t> g_pipelines_alive{0};
 
 using namespace nx::vk;
+
+static PipelineDynamicCommands dynamic_commands;
+bool vk_dynamic_pipeline_state(){return dynamic_commands.cull!=nullptr;}
+bool configure_pipeline_dynamic_state(VkDevice device,PFN_vkGetDeviceProcAddr get,uint32_t api,bool requested){
+    return dynamic_commands.load(device,get,api,requested);
+}
 
 // NVN views carry a format: the game renders into RGBA8 textures through sRGB views (the GPU encodes on write and
 // blends in linear) and samples them the same way. Ignoring it lost one conversion per draw: far too much contrast
@@ -194,7 +219,7 @@ static size_t shader_module_cap() {
 // `unwritten`: fragment input locations the vertex stage does not write (default_unwritten_inputs).
 // `outputs`: integer color-attachment kinds; independent of the vertex-input diagnostic override.
 VkShaderModule module_of(const ShaderInfo* s, const uint8_t* kinds = nullptr, uint32_t unwritten = 0,
-                         const uint8_t* outputs = nullptr) {
+                         const uint8_t* outputs = nullptr, uint32_t alpha_func = 8) {
     // The integer-vertex-input patch (skinned models' bone indices; without it Metal refuses every character's
     // pipeline, DEBUG.md #25/#26). NX_INT_ATTRIBS=0 turns it off.
     static const char* int_env = std::getenv("NX_INT_ATTRIBS");
@@ -215,7 +240,11 @@ VkShaderModule module_of(const ShaderInfo* s, const uint8_t* kinds = nullptr, ui
             if (!(found->second >> n & 1)) k[n] = 0;
     }
     std::string o = outputs ? std::string(reinterpret_cast<const char*>(outputs), 16) : std::string(16, '\0');
-    auto& entry = g_shader_modules.touch({s, k, unwritten, o});
+    std::string variant_outputs=o;
+    if(s->stage==ShaderStage::Fragment&&alpha_func>=1&&alpha_func<=7){
+        variant_outputs.append("sp2-alpha-test-v1");variant_outputs.push_back(char(alpha_func));
+    }else alpha_func=8;
+    auto& entry = g_shader_modules.touch({s, k, unwritten, variant_outputs});
     auto& m = entry.handle;
     if (!m) {
         // NX_SHADER_STATS: the per-draw-variant cost (a patched copy of the whole SPIR-V module and its VkShaderModule).
@@ -225,20 +254,24 @@ VkShaderModule module_of(const ShaderInfo* s, const uint8_t* kinds = nullptr, ui
         ModuleBuildTiming module_timing;
         bool is_patched = false;
         std::vector<uint32_t> code;
-        const bool prepared=module_variant_read(s,k,unwritten,o,code,is_patched);
+        const bool prepared=module_variant_read(s,k,unwritten,variant_outputs,code,is_patched);
         std::vector<uint32_t> expected;
         bool expected_int=false;
         if(prepared&&module_variants_verify()){expected=code;expected_int=is_patched;}
         if(!prepared||module_variants_verify()) {
         const uint8_t* int_kinds = k != std::string(16, '\0') ? reinterpret_cast<const uint8_t*>(k.data()) : nullptr;
         code = patched_spirv(s, int_kinds, unwritten, &is_patched);
+        if(alpha_func!=8){
+            std::string error;
+            if(!patch_alpha_test(code,alpha_func,error))throw std::runtime_error("fragment alpha test: "+error);
+        }
         if (o != std::string(16, '\0')) {
             std::vector<uint32_t> integer_outputs;
             if (patch_int_outputs(code, reinterpret_cast<const uint8_t*>(o.data()), integer_outputs))
                 code.swap(integer_outputs);
         }
         if (s->stage == ShaderStage::Vertex) clip_z_module(s, code);  // NX_CLIP_Z_PATCH (nvn_spirv_clip.cpp)
-            module_variant_record(s,k,unwritten,o,code,is_patched);
+            module_variant_record(s,k,unwritten,variant_outputs,code,is_patched);
             if(prepared&&(expected!=code||expected_int!=is_patched))throw std::runtime_error("prepared module variant differs from original transformations");
         }
         // NX_PREPARED_MODULE_WORDS_END
@@ -380,15 +413,42 @@ bool ufloat_raw() {
 
 }  // namespace
 
+// Describe an already-created native view, including default/fallback identity views.
+bool inspect_sampled_view(const GpuImage& image,VkImageView view,VkImageViewCreateInfo& result){
+    if(!view||!image.image)return false;
+    VkImageViewCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};info.image=image.image;
+    info.subresourceRange={image.aspect==(VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT)?VK_IMAGE_ASPECT_DEPTH_BIT:image.aspect,0,image.levels,0,image.layers};
+    if(view==image.view){info.viewType=image.view_type;info.format=image.format;result=info;return true;}
+    for(const auto& [key,candidate]:g_sampled_views){
+        if(candidate!=view||std::get<0>(key)!=image.image)continue;
+        info.viewType=std::get<1>(key);const uint32_t mapping=std::get<2>(key);const uint64_t range=std::get<3>(key);
+        info.components={VkComponentSwizzle(mapping&255),VkComponentSwizzle(mapping>>8&255),VkComponentSwizzle(mapping>>16&255),VkComponentSwizzle(mapping>>24)};
+        info.format=VkFormat(std::get<4>(key));auto& sub=info.subresourceRange;
+        sub.baseMipLevel=uint32_t(range&65535);sub.levelCount=uint32_t(range>>16&65535);sub.baseArrayLayer=uint32_t(range>>32&65535);
+        if(sub.baseMipLevel>=image.levels||!sub.levelCount||sub.levelCount>image.levels-sub.baseMipLevel||sub.baseArrayLayer>=image.layers)return false;
+        sub.layerCount=std::min(uint32_t(range>>48)?uint32_t(range>>48):image.layers-sub.baseArrayLayer,image.layers-sub.baseArrayLayer);
+        if(info.viewType==VK_IMAGE_VIEW_TYPE_2D||info.viewType==VK_IMAGE_VIEW_TYPE_1D)sub.layerCount=1;
+        else if(info.viewType==VK_IMAGE_VIEW_TYPE_CUBE)sub.layerCount=6;
+        else if(info.viewType==VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)sub.layerCount-=sub.layerCount%6;
+        if(!sub.layerCount||sub.layerCount>image.layers-sub.baseArrayLayer)return false;
+        result=info;return true;
+    }return false;
+}
+
 // ---- layouts ----------------------------------------------------------------------------------------------------------
 
 const ProgramLayout& program_layout(const std::vector<const ShaderInfo*>& stages) {
     CpuReplayScope cpu_scope(CpuReplayStage::ProgramLayoutLookup);
     static std::map<std::vector<const ShaderInfo*>, ProgramLayout> cache;
-    static const std::pair<const std::vector<const ShaderInfo*>, ProgramLayout>* last = nullptr;  // entries stay
-    if (last && last->first == stages) return last->second;  // runs of draws use one program
+    static constexpr size_t kLayoutCacheSize = 2048;
+    static const std::pair<const std::vector<const ShaderInfo*>, ProgramLayout>* recent[kLayoutCacheSize]{};
+    uint64_t lh = stages.size() * 0x9E3779B97F4A7C15ull;
+    for (const ShaderInfo* s : stages)
+        lh = (lh ^ reinterpret_cast<uintptr_t>(s)) * 0x100000001B3ull;
+    auto*& lslot = recent[(lh ^ (lh >> 16)) & (kLayoutCacheSize - 1)];
+    if (lslot && lslot->first == stages) return lslot->second;
     auto it = cache.find(stages);
-    if (it != cache.end()) return (last = &*it)->second;
+    if (it != cache.end()) return (lslot = &*it)->second;
     std::map<uint32_t, VkDescriptorSetLayoutBinding> sets[4];
     for (const ShaderInfo* s : stages)
         for (const DescriptorBinding& b : s->refl.bindings) {
@@ -460,7 +520,9 @@ const ProgramLayout& program_layout(const std::vector<const ShaderInfo*>& stages
         log("nvn/vk: pipeline layouts: %llu programs, %llu native created, %llu reused (sharing %s)",
             (unsigned long long)programs, (unsigned long long)created,
             (unsigned long long)reused, share_layouts ? "on" : "off");
-    return cache[stages] = pl;
+    auto [ins, _] = cache.emplace(stages, pl);
+    ins->second = pl;
+    return (lslot = &*ins)->second;
 }
 
 // ---- graphics pipelines ---------------------------------------------------------------------------------------------
@@ -472,8 +534,304 @@ uint64_t g_submit_serial = 0;
 std::deque<std::pair<uint64_t, VkPipeline>> g_pipe_dead;
 
 static GraphicsPipelineLibraries& graphics_pipeline_libraries() {
-    static GraphicsPipelineLibraries libraries(vk_device(), vk_graphics_pipeline_libraries(), shader_variant_identity);
+    static const bool parallel = [] {
+        const char* e=std::getenv("NX_PARALLEL_PIPELINE_LIBRARIES");
+        const bool enabled=e&&!std::strcmp(e,"1");
+        if(enabled)log("nvn/vk: parallel shader libraries enabled; at most one native-call worker, joined before drawing");
+        return enabled;
+    }();
+    static const bool library_feedback = [] {
+        const char* e=std::getenv("NX_PIPELINE_LIBRARY_FEEDBACK");
+        if(!e||std::strcmp(e,"1"))return false;
+        VkPhysicalDeviceProperties properties{};
+        p_vkGetPhysicalDeviceProperties(vk_physical(),&properties);
+        const bool supported=properties.apiVersion>=VK_API_VERSION_1_3;
+        log("nvn/vk: shader library cache feedback %s",supported?"enabled":"unavailable: Vulkan 1.3 required");
+        return supported;
+    }();
+    static GraphicsPipelineLibraries libraries(vk_device(), vk_graphics_pipeline_libraries(), shader_variant_identity, parallel, library_feedback);
     return libraries;
+}
+
+// ---- [FAST6] Async background GPL shader-library prewarm --------------------
+// Compiles PRE_RASTERIZATION (subset 1) and FRAGMENT_SHADER (subset 2) Vulkan
+// pipeline libraries on below-normal background worker threads as soon as the
+// game loads stage shaders via nvnProgramSetShaders(), eliminating 100-194ms
+// draw-time fragment-shader stalls on unseen Salmon Run / Turf War stages.
+// Kill switch: NX_ASYNC_GPL_PREWARM=0.
+namespace {
+
+bool gpl_prewarm_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("NX_ASYNC_GPL_PREWARM");
+        return !e || e[0] != '0';
+    }();
+    return on && vk_device() && vk_graphics_pipeline_libraries() && vk_dynamic_pipeline_state();
+}
+
+struct GplPrewarmPool {
+    std::mutex prog_mu;
+    std::deque<std::pair<const ShaderInfo*, const ShaderInfo*>> pending_progs;
+    std::set<std::pair<const ShaderInfo*, const ShaderInfo*>> seen_progs;
+
+    std::mutex work_mu;
+    std::condition_variable work_cv;
+    std::deque<GplPrewarmSpec> jobs;
+    std::vector<std::tuple<size_t, std::string, VkPipeline>> done;
+    std::vector<std::thread> workers;
+    VkDevice device = VK_NULL_HANDLE;
+    VkPipelineCache cache = VK_NULL_HANDLE;
+    bool started = false;
+    bool stopping = false;
+
+    // gpu_lock()-only tracking of keys already queued or published.
+    std::unordered_set<std::string> queued_keys;
+    std::atomic<uint32_t> inflight{0};
+    std::atomic<uint64_t> compiled{0}, published{0}, discarded{0}, failed{0};
+
+    void ensure_started(VkDevice dev, VkPipelineCache pc) {
+        if (started || stopping || !dev) return;
+        device = dev;
+        cache = pc;
+        const unsigned hw = std::thread::hardware_concurrency();
+        const unsigned nworkers = std::clamp(hw / 2u, 2u, 4u);
+        started = true;
+        workers.reserve(nworkers);
+        for (unsigned i = 0; i < nworkers; ++i) {
+            workers.emplace_back([this] { worker_loop(); });
+        }
+        log("nvn/vk: async GPL shader prewarm active (%u background workers; NX_ASYNC_GPL_PREWARM=0 disables)", nworkers);
+    }
+
+    void worker_loop() {
+#ifdef _WIN32
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+        for (;;) {
+            GplPrewarmSpec spec;
+            {
+                std::unique_lock lk(work_mu);
+                work_cv.wait(lk, [&] { return stopping || !jobs.empty(); });
+                if (stopping) break;
+                spec = std::move(jobs.front());
+                jobs.pop_front();
+            }
+            spec.fixup_pointers();
+            VkPipeline handle = VK_NULL_HANDLE;
+            const VkResult r = p_vkCreateGraphicsPipelines(device, cache, 1, &spec.ci, nullptr, &handle);
+            if (r == VK_SUCCESS && handle) {
+                compiled.fetch_add(1, std::memory_order_relaxed);
+                std::lock_guard lk(work_mu);
+                done.emplace_back(spec.subset, std::move(spec.key), handle);
+            } else {
+                failed.fetch_add(1, std::memory_order_relaxed);
+                if (handle) p_vkDestroyPipeline(device, handle, nullptr);
+            }
+            inflight.fetch_sub(1, std::memory_order_release);
+        }
+    }
+
+    void enqueue_spec(GplPrewarmSpec&& spec) {
+        if (stopping) return;
+        if (!queued_keys.insert(spec.key).second) return;
+        inflight.fetch_add(1, std::memory_order_acq_rel);
+        {
+            std::lock_guard lk(work_mu);
+            jobs.push_back(std::move(spec));
+        }
+        work_cv.notify_one();
+    }
+
+    void drain_completed(GraphicsPipelineLibraries& libs) {
+        std::vector<std::tuple<size_t, std::string, VkPipeline>> batch;
+        {
+            std::lock_guard lk(work_mu);
+            if (done.empty()) return;
+            batch.swap(done);
+        }
+        for (auto& [subset, key, handle] : batch) {
+            if (libs.publish_prewarmed(subset, key, handle)) {
+                published.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                discarded.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    void shutdown() {
+        {
+            std::lock_guard lk(work_mu);
+            if (!started) return;
+            stopping = true;
+            const size_t dropped = jobs.size();
+            jobs.clear();
+            if (dropped) inflight.fetch_sub(uint32_t(dropped), std::memory_order_release);
+        }
+        work_cv.notify_all();
+        for (auto& t : workers) {
+            if (t.joinable()) t.join();
+        }
+        workers.clear();
+        {
+            std::lock_guard lk(work_mu);
+            for (auto& [subset, key, handle] : done) {
+                if (handle && device) p_vkDestroyPipeline(device, handle, nullptr);
+            }
+            done.clear();
+        }
+        started = false;
+        log("nvn/vk: async GPL prewarm summary: %llu compiled, %llu published, %llu duplicate, %llu failed",
+            (unsigned long long)compiled.load(), (unsigned long long)published.load(),
+            (unsigned long long)discarded.load(), (unsigned long long)failed.load());
+    }
+};
+
+GplPrewarmPool& gpl_prewarm_pool() {
+    static GplPrewarmPool pool;
+    return pool;
+}
+
+bool gpl_prewarm_busy() {
+    return gpl_prewarm_pool().inflight.load(std::memory_order_acquire) != 0;
+}
+
+void gpl_prewarm_drain_completed() {
+    if (!gpl_prewarm_pool().started) return;
+    gpl_prewarm_pool().drain_completed(graphics_pipeline_libraries());
+}
+
+void gpl_prewarm_pump() {
+    if (!gpl_prewarm_enabled()) return;
+    auto& pool = gpl_prewarm_pool();
+    if (pool.stopping) return;
+    auto& libs = graphics_pipeline_libraries();
+    if (!libs.enabled()) return;
+
+    pool.drain_completed(libs);
+
+    // Keep queue bounded so we never starve active frames or bloat memory.
+    if (pool.inflight.load(std::memory_order_acquire) >= 256) return;
+
+    std::vector<std::pair<const ShaderInfo*, const ShaderInfo*>> batch;
+    {
+        std::lock_guard lk(pool.prog_mu);
+        while (!pool.pending_progs.empty() && batch.size() < 48) {
+            batch.push_back(pool.pending_progs.front());
+            pool.pending_progs.pop_front();
+        }
+    }
+    if (batch.empty()) return;
+
+    const VkPipelineCache shared_cache = pipeline_cache();
+    pool.ensure_started(vk_device(), shared_cache);
+
+    VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportDepthClipControlCreateInfoEXT clip{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT};
+    clip.negativeOneToOne = VK_TRUE;
+    VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    vp.viewportCount = vp.scissorCount = 1;
+    if (vk_depth_clip_control() && !depth_remap()) vp.pNext = &clip;
+    VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    ds.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+    VkPipelineColorBlendAttachmentState att{};
+    att.colorWriteMask = 0xF;
+    VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    cb.attachmentCount = 1;
+    cb.pAttachments = &att;
+    VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    const Fast6Eds3State& eds3 = fast6_eds3();
+    if (eds3.dynamic_state_count) {
+        dy.dynamicStateCount = eds3.dynamic_state_count;
+        dy.pDynamicStates = eds3.dynamic_states;
+    } else {
+        dy.dynamicStateCount = uint32_t(std::size(pipeline_dynamic_states));
+        dy.pDynamicStates = pipeline_dynamic_states;
+    }
+    VkFormat dummy_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+    VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+    ri.colorAttachmentCount = 1;
+    ri.pColorAttachmentFormats = &dummy_fmt;
+
+    std::vector<GplPrewarmSpec> specs;
+    for (const auto& [vs, fs] : batch) {
+        if (!vs || !vs->usable || (fs && !fs->usable)) continue;
+        std::vector<const ShaderInfo*> prog_stages;
+        prog_stages.push_back(vs);
+        if (fs) prog_stages.push_back(fs);
+        const ProgramLayout& layout = program_layout(prog_stages);
+        if (!layout.layout) continue;
+
+        VkPipelineShaderStageCreateInfo stages[2]{};
+        uint32_t nstages = 0;
+        const uint32_t unwritten = unwritten_inputs(vs, fs);
+        VkShaderModule vm = module_of(vs, nullptr, 0, nullptr, 8);
+        if (!vm) continue;
+        stages[nstages].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[nstages].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        stages[nstages].module = vm;
+        stages[nstages].pName = "main";
+        ++nstages;
+        if (fs) {
+            VkShaderModule fm = module_of(fs, nullptr, unwritten, nullptr, 8);
+            if (!fm) continue;
+            stages[nstages].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            stages[nstages].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+            stages[nstages].module = fm;
+            stages[nstages].pName = "main";
+            ++nstages;
+        }
+
+        VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        ci.pNext = &ri;
+        ci.stageCount = nstages;
+        ci.pStages = stages;
+        ci.pVertexInputState = eds3.vertex_input ? nullptr : &vi;
+        ci.pInputAssemblyState = &ia;
+        ci.pViewportState = &vp;
+        ci.pRasterizationState = &rs;
+        ci.pMultisampleState = &ms;
+        ci.pDepthStencilState = &ds;
+        ci.pColorBlendState = &cb;
+        ci.pDynamicState = &dy;
+        ci.layout = layout.layout;
+
+        if (libs.prepare_shader_prewarm(ci, specs)) {
+            for (auto& spec : specs) {
+                pool.enqueue_spec(std::move(spec));
+            }
+        }
+    }
+}
+
+}  // namespace
+
+void gpl_prewarm_enqueue_program(const std::vector<const ShaderInfo*>& stages) {
+    const ShaderInfo* vs = nullptr;
+    const ShaderInfo* fs = nullptr;
+    for (const ShaderInfo* s : stages) {
+        if (!s || !s->usable) continue;
+        if (s->stage == ShaderStage::Vertex) vs = s;
+        else if (s->stage == ShaderStage::Fragment) fs = s;
+    }
+    if (!vs) return;
+    auto& pool = gpl_prewarm_pool();
+    std::lock_guard lk(pool.prog_mu);
+    if (pool.seen_progs.insert({vs, fs}).second) {
+        pool.pending_progs.emplace_back(vs, fs);
+    }
+}
+
+void gpl_prewarm_shutdown() {
+    gpl_prewarm_pool().shutdown();
 }
 
 // PATCH-CULL-TRACE: the one cull / front-face rule (nvn_pipeline.h), and its recorder. Splitting the rule out of
@@ -758,19 +1116,423 @@ static auto& pipeline_key_memo(){
     return memo;
 }
 
-VkPipeline graphics_pipeline(const PipelineKey& key, const ProgramLayout& layout) {
+size_t pipeline_capacity() {
+    static const size_t cap = [] {
+        const char* e = std::getenv("NX_PIPE_CAP");
+        return e ? size_t(std::strtoul(e, nullptr, 10)) : size_t(2048);
+    }();
+    return cap;
+}
+
+static VkPipelineDepthStencilStateCreateInfo pipeline_depth_state(const PipelineKey& key){
+    VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    const bool has_depth=key.depth_format!=VK_FORMAT_UNDEFINED;
+    ds.depthTestEnable=has_depth&&key.depth.depth_test;
+    ds.depthWriteEnable=has_depth&&key.depth.depth_write;
+    ds.depthCompareOp=vk_compare(key.depth.depth_func);
+#if defined(__APPLE__)
+    if(key.depth.depth_func==3&&!key.depth.depth_write){
+        static const bool equal_always=std::getenv("NX_EQUAL_ALWAYS")!=nullptr;
+        ds.depthCompareOp=equal_always?VK_COMPARE_OP_ALWAYS:VK_COMPARE_OP_LESS_OR_EQUAL;
+    }
+#endif
+    static const bool no_stencil=std::getenv("NX_NO_STENCIL")!=nullptr;
+    ds.stencilTestEnable=has_depth&&key.depth.stencil_test&&!no_stencil;
+    VkStencilOpState* faces[]={&ds.front,&ds.back};
+    for(unsigned face=0;face<2;++face){
+        auto& state=*faces[face];
+        state.failOp=vk_stencil_op(key.depth.stencil_fail[face]);
+        state.depthFailOp=vk_stencil_op(key.depth.depth_fail[face]);
+        state.passOp=vk_stencil_op(key.depth.depth_pass[face]);
+        state.compareOp=vk_compare(key.depth.stencil_func[face]);
+        state.compareMask=state.writeMask=0xff;
+    }
+    return ds;
+}
+static VkBool32 pipeline_depth_bias(const PipelineKey& key){
+    const uint32_t offset_bit=key.polygon.mode<=2?1u<<key.polygon.mode:4u;
+    return (key.polygon.offset_enables&offset_bit)||equal_slack_pass(key.depth)?VK_TRUE:VK_FALSE;
+}
+void graphics_dynamic_state(VkCommandBuffer cb,const PipelineKey& key,PipelineDynamicState& bound){
+    if(!vk_dynamic_pipeline_state())return;
+    const auto cull=cull_decision(key);
+    const auto ds=pipeline_depth_state(key);
+    const uint32_t values[]={cull.cull_mode,uint32_t(cull.front_face),pipeline_depth_bias(key),
+        ds.depthTestEnable,ds.depthWriteEnable,uint32_t(ds.depthCompareOp),ds.depthBoundsTestEnable,ds.stencilTestEnable,
+        uint32_t(ds.front.failOp),uint32_t(ds.front.passOp),uint32_t(ds.front.depthFailOp),uint32_t(ds.front.compareOp),
+        uint32_t(ds.back.failOp),uint32_t(ds.back.passOp),uint32_t(ds.back.depthFailOp),uint32_t(ds.back.compareOp)};
+    const auto changed=[&](unsigned first,unsigned count=1){
+        return !bound.valid||std::memcmp(bound.values+first,values+first,count*sizeof(uint32_t))!=0;
+    };
+    if(changed(0))dynamic_commands.cull(cb,cull.cull_mode);
+    if(changed(1))dynamic_commands.front(cb,cull.front_face);
+    if(changed(2))dynamic_commands.depth_bias(cb,values[2]);
+    if(changed(3))dynamic_commands.depth_test(cb,ds.depthTestEnable);
+    if(changed(4))dynamic_commands.depth_write(cb,ds.depthWriteEnable);
+    if(changed(5))dynamic_commands.depth_compare(cb,ds.depthCompareOp);
+    if(changed(6))dynamic_commands.depth_bounds(cb,ds.depthBoundsTestEnable);
+    if(changed(7))dynamic_commands.stencil_test(cb,ds.stencilTestEnable);
+    if(changed(8,4))dynamic_commands.stencil_op(cb,VK_STENCIL_FACE_FRONT_BIT,ds.front.failOp,ds.front.passOp,ds.front.depthFailOp,ds.front.compareOp);
+    if(changed(12,4))dynamic_commands.stencil_op(cb,VK_STENCIL_FACE_BACK_BIT,ds.back.failOp,ds.back.passOp,ds.back.depthFailOp,ds.back.compareOp);
+    std::memcpy(bound.values,values,sizeof values);
+    bound.valid=true;
+}
+
+bool graphics_dynamic_state_capture(const PipelineKey& key, uint32_t out_values[16]) {
+    if (!vk_dynamic_pipeline_state()) return false;
+    const auto cull = cull_decision(key);
+    const auto ds = pipeline_depth_state(key);
+    const uint32_t values[16] = {
+        cull.cull_mode, uint32_t(cull.front_face), pipeline_depth_bias(key),
+        ds.depthTestEnable, ds.depthWriteEnable, uint32_t(ds.depthCompareOp), ds.depthBoundsTestEnable, ds.stencilTestEnable,
+        uint32_t(ds.front.failOp), uint32_t(ds.front.passOp), uint32_t(ds.front.depthFailOp), uint32_t(ds.front.compareOp),
+        uint32_t(ds.back.failOp), uint32_t(ds.back.passOp), uint32_t(ds.back.depthFailOp), uint32_t(ds.back.compareOp)};
+    std::memcpy(out_values, values, sizeof(values));
+    return true;
+}
+
+// [FAST6-EDS3] Shared helper for blend equation / write mask / vertex input 2EXT.
+static VkColorBlendEquationEXT make_blend_eq(const BlendTarget& b, bool ufloat) {
+    auto factor = [ufloat](uint32_t f) {
+        VkBlendFactor v = vk_blend_factor(f);
+        if (!ufloat) return v;
+        return v == VK_BLEND_FACTOR_DST_ALPHA             ? VK_BLEND_FACTOR_ONE
+               : v == VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA ? VK_BLEND_FACTOR_ZERO
+               : v == VK_BLEND_FACTOR_SRC_ALPHA_SATURATE  ? VK_BLEND_FACTOR_ZERO
+                                                          : v;
+    };
+    VkColorBlendEquationEXT eq{};
+    eq.srcColorBlendFactor = factor(b.src_rgb);
+    eq.dstColorBlendFactor = factor(b.dst_rgb);
+    eq.colorBlendOp = vk_blend_op(b.eq_rgb);
+    eq.srcAlphaBlendFactor = factor(b.src_a);
+    eq.dstAlphaBlendFactor = factor(b.dst_a);
+    eq.alphaBlendOp = vk_blend_op(b.eq_a);
+    return eq;
+}
+
+static int eds3_mask_force() {
+    static const int mask_force = [] {
+        const char* e = std::getenv("NX_MASK_FORCE");
+        return e ? int(std::strtol(e, nullptr, 16)) : -1;
+    }();
+    return mask_force;
+}
+
+static bool eds3_no_a2c() {
+    static const bool no_a2c = std::getenv("NX_NO_ALPHA_TO_COVERAGE") != nullptr;
+    return no_a2c;
+}
+
+bool graphics_eds3_capture(const PipelineKey& key, Fast6Eds3Captured& out) {
+    const Fast6Eds3State& eds3 = fast6_eds3();
+    const uint32_t bits = eds3.feature_bits();
+    out.bits = bits;
+    if (!bits) return false;
+    if (eds3.polygon_mode) {
+        out.polygon_mode = key.polygon.mode == 0 ? VK_POLYGON_MODE_POINT
+                         : key.polygon.mode == 1 ? VK_POLYGON_MODE_LINE
+                                                 : VK_POLYGON_MODE_FILL;
+    }
+    if (eds3.depth_clamp_enable) {
+        out.depth_clamp = key.depth_clamp && vk_features().depthClamp ? VK_TRUE : VK_FALSE;
+    }
+    if (eds3.alpha_to_coverage_enable) {
+        out.alpha_to_coverage = key.alpha_to_coverage && !eds3_no_a2c() ? VK_TRUE : VK_FALSE;
+    }
+    out.color_count = key.color_count > 8 ? 8u : key.color_count;
+    if (out.color_count > 0 && (eds3.color_blend_enable || eds3.color_blend_equation || eds3.color_write_mask)) {
+        const int mf = eds3_mask_force();
+        for (uint32_t k = 0; k < out.color_count; ++k) {
+            if (eds3.color_blend_enable) {
+                out.blend_enable[k] = key.color.blend_enable[k] ? VK_TRUE : VK_FALSE;
+            }
+            if (eds3.color_blend_equation) {
+                const bool ufloat = ((key.ufloat_colors >> k) & 1u) && !ufloat_raw();
+                out.blend_eq[k] = make_blend_eq(key.blend[k], ufloat);
+            }
+            if (eds3.color_write_mask) {
+                out.color_mask[k] = mf >= 0 ? VkColorComponentFlags(mf & 0xF) : (key.mask.mask[k] & 0xF);
+            }
+        }
+    }
+    if (eds3.vertex_input) {
+        uint32_t nbind = 0, nattr = 0;
+        bool streams_used[16] = {}, zero_used = false;
+        if (key.vs) {
+            for (const ShaderIo& in : key.vs->refl.inputs) {
+                if (nattr >= 16) break;
+                VkVertexInputAttributeDescription2EXT a{VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT};
+                a.location = in.location;
+                a.binding = 15;
+                a.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+                a.offset = 0;
+                if (in.location < key.attrib_count) {
+                    const VertexAttrib& va = key.attribs[in.location];
+                    const VkFormat f = vk_vertex_format(va.format);
+                    if (f != VK_FORMAT_UNDEFINED && va.stream < 15) {
+                        a.binding = va.stream;
+                        a.format = f;
+                        a.offset = va.offset;
+                        streams_used[va.stream] = true;
+                    }
+                }
+                if (a.binding == 15) zero_used = true;
+                out.vi_attrs[nattr++] = a;
+            }
+        }
+        for (uint32_t s = 0; s < 15; ++s) {
+            if (streams_used[s] && nbind < 16) {
+                const VertexStream& vs = key.streams[s];
+                VkVertexInputBindingDescription2EXT b{VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT};
+                b.binding = s;
+                b.stride = vs.stride;
+                b.inputRate = vs.divisor ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX;
+                b.divisor = 1;  // matches existing VkPipelineVertexInputState behavior; VUID-06226/06227
+                out.vi_binds[nbind++] = b;
+            }
+        }
+        if (zero_used && nbind < 16) {
+            VkVertexInputBindingDescription2EXT b{VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT};
+            b.binding = 15;
+            b.stride = 0;
+            b.inputRate = VK_VERTEX_INPUT_RATE_INSTANCE;
+            b.divisor = 1;
+            out.vi_binds[nbind++] = b;
+        }
+        out.vi_bind_count = nbind;
+        out.vi_attr_count = nattr;
+    }
+    return true;
+}
+
+uint32_t g_eds3_dirty_mask = EDS3_DIRTY_ALL;
+
+void graphics_eds3_state(VkCommandBuffer cb, const PipelineKey& key, Fast6Eds3Bound& bound) {
+    const Fast6Eds3State& eds3 = fast6_eds3();
+    if (!eds3.feature_bits()) return;
+    uint32_t dirty = bound.dirty_mask | g_eds3_dirty_mask;
+    if (bound.last_vs != key.vs) dirty |= EDS3_DIRTY_VI;
+    if (bound.last_color_count != key.color_count || bound.last_ufloat_colors != key.ufloat_colors)
+        dirty |= EDS3_DIRTY_BLEND;
+    if (dirty == 0) return;
+
+    if (dirty & EDS3_DIRTY_POLY) {
+        if (eds3.polygon_mode && eds3.cmd_set_polygon_mode) {
+            const uint32_t pm = key.polygon.mode == 0 ? VK_POLYGON_MODE_POINT
+                              : key.polygon.mode == 1 ? VK_POLYGON_MODE_LINE
+                                                      : VK_POLYGON_MODE_FILL;
+            if (!bound.polygon_mode_valid || bound.polygon_mode != pm) {
+                eds3.cmd_set_polygon_mode(cb, VkPolygonMode(pm));
+                bound.polygon_mode = pm;
+                bound.polygon_mode_valid = true;
+            }
+        }
+        if (eds3.depth_clamp_enable && eds3.cmd_set_depth_clamp_enable) {
+            const VkBool32 dc = key.depth_clamp && vk_features().depthClamp ? VK_TRUE : VK_FALSE;
+            if (!bound.depth_clamp_valid || bound.depth_clamp != dc) {
+                eds3.cmd_set_depth_clamp_enable(cb, dc);
+                bound.depth_clamp = dc;
+                bound.depth_clamp_valid = true;
+            }
+        }
+    }
+
+    if (dirty & EDS3_DIRTY_A2C) {
+        if (eds3.alpha_to_coverage_enable && eds3.cmd_set_alpha_to_coverage_enable) {
+            const VkBool32 a2c = key.alpha_to_coverage && !eds3_no_a2c() ? VK_TRUE : VK_FALSE;
+            if (!bound.alpha_to_coverage_valid || bound.alpha_to_coverage != a2c) {
+                eds3.cmd_set_alpha_to_coverage_enable(cb, a2c);
+                bound.alpha_to_coverage = a2c;
+                bound.alpha_to_coverage_valid = true;
+            }
+        }
+    }
+
+    if (dirty & EDS3_DIRTY_BLEND) {
+        const uint32_t color_count = key.color_count > 8 ? 8u : key.color_count;
+        if (color_count > 0) {
+            if (eds3.color_blend_enable && eds3.cmd_set_color_blend_enable) {
+                VkBool32 be[8]{};
+                for (uint32_t k = 0; k < color_count; ++k)
+                    be[k] = key.color.blend_enable[k] ? VK_TRUE : VK_FALSE;
+                if (!bound.blend_enable_valid || bound.blend_enable_count != color_count ||
+                    std::memcmp(bound.blend_enable, be, color_count * sizeof(VkBool32)) != 0) {
+                    eds3.cmd_set_color_blend_enable(cb, 0, color_count, be);
+                    bound.blend_enable_count = color_count;
+                    std::memcpy(bound.blend_enable, be, color_count * sizeof(VkBool32));
+                    bound.blend_enable_valid = true;
+                }
+            }
+            if (eds3.color_blend_equation && eds3.cmd_set_color_blend_equation) {
+                VkColorBlendEquationEXT eq[8]{};
+                for (uint32_t k = 0; k < color_count; ++k) {
+                    const bool ufloat = ((key.ufloat_colors >> k) & 1u) && !ufloat_raw();
+                    eq[k] = make_blend_eq(key.blend[k], ufloat);
+                }
+                if (!bound.blend_eq_valid || bound.blend_eq_count != color_count ||
+                    std::memcmp(bound.blend_eq, eq, color_count * sizeof(VkColorBlendEquationEXT)) != 0) {
+                    eds3.cmd_set_color_blend_equation(cb, 0, color_count, eq);
+                    bound.blend_eq_count = color_count;
+                    std::memcpy(bound.blend_eq, eq, color_count * sizeof(VkColorBlendEquationEXT));
+                    bound.blend_eq_valid = true;
+                }
+            }
+            if (eds3.color_write_mask && eds3.cmd_set_color_write_mask) {
+                const int mf = eds3_mask_force();
+                VkColorComponentFlags cm[8]{};
+                for (uint32_t k = 0; k < color_count; ++k)
+                    cm[k] = mf >= 0 ? VkColorComponentFlags(mf & 0xF) : (key.mask.mask[k] & 0xF);
+                if (!bound.color_mask_valid || bound.color_mask_count != color_count ||
+                    std::memcmp(bound.color_mask, cm, color_count * sizeof(VkColorComponentFlags)) != 0) {
+                    eds3.cmd_set_color_write_mask(cb, 0, color_count, cm);
+                    bound.color_mask_count = color_count;
+                    std::memcpy(bound.color_mask, cm, color_count * sizeof(VkColorComponentFlags));
+                    bound.color_mask_valid = true;
+                }
+            }
+        }
+    }
+
+    if ((dirty & EDS3_DIRTY_VI) && eds3.vertex_input && eds3.cmd_set_vertex_input) {
+        uint32_t nbind = 0, nattr = 0;
+        bool streams_used[16] = {}, zero_used = false;
+        VkVertexInputBindingDescription2EXT vi_binds[16]{};
+        VkVertexInputAttributeDescription2EXT vi_attrs[16]{};
+        if (key.vs) {
+            for (const ShaderIo& in : key.vs->refl.inputs) {
+                if (nattr >= 16) break;
+                VkVertexInputAttributeDescription2EXT a{VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT};
+                a.location = in.location;
+                a.binding = 15;
+                a.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+                a.offset = 0;
+                if (in.location < key.attrib_count) {
+                    const VertexAttrib& va = key.attribs[in.location];
+                    const VkFormat f = vk_vertex_format(va.format);
+                    if (f != VK_FORMAT_UNDEFINED && va.stream < 15) {
+                        a.binding = va.stream;
+                        a.format = f;
+                        a.offset = va.offset;
+                        streams_used[va.stream] = true;
+                    }
+                }
+                if (a.binding == 15) zero_used = true;
+                vi_attrs[nattr++] = a;
+            }
+        }
+        for (uint32_t s = 0; s < 15; ++s) {
+            if (streams_used[s] && nbind < 16) {
+                const VertexStream& vs = key.streams[s];
+                VkVertexInputBindingDescription2EXT b{VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT};
+                b.binding = s;
+                b.stride = vs.stride;
+                b.inputRate = vs.divisor ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX;
+                b.divisor = 1;  // matches existing VkPipelineVertexInputState behavior; VUID-06226/06227
+                vi_binds[nbind++] = b;
+            }
+        }
+        if (zero_used && nbind < 16) {
+            VkVertexInputBindingDescription2EXT b{VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT};
+            b.binding = 15;
+            b.stride = 0;
+            b.inputRate = VK_VERTEX_INPUT_RATE_INSTANCE;
+            b.divisor = 1;
+            vi_binds[nbind++] = b;
+        }
+        const bool same = bound.vertex_input_valid &&
+                          bound.vi_bind_count == nbind &&
+                          bound.vi_attr_count == nattr &&
+                          (nbind == 0 ||
+                           std::memcmp(bound.vi_binds, vi_binds,
+                                       nbind * sizeof(VkVertexInputBindingDescription2EXT)) == 0) &&
+                          (nattr == 0 ||
+                           std::memcmp(bound.vi_attrs, vi_attrs,
+                                       nattr * sizeof(VkVertexInputAttributeDescription2EXT)) == 0);
+        if (!same) {
+            eds3.cmd_set_vertex_input(cb, nbind, nbind ? vi_binds : nullptr,
+                                      nattr, nattr ? vi_attrs : nullptr);
+            bound.vi_bind_count = nbind;
+            bound.vi_attr_count = nattr;
+            if (nbind) std::memcpy(bound.vi_binds, vi_binds, nbind * sizeof(VkVertexInputBindingDescription2EXT));
+            if (nattr) std::memcpy(bound.vi_attrs, vi_attrs, nattr * sizeof(VkVertexInputAttributeDescription2EXT));
+            bound.vertex_input_valid = true;
+        }
+    }
+
+    g_eds3_dirty_mask = 0;
+    bound.dirty_mask = 0;
+    bound.last_vs = key.vs;
+    bound.last_color_count = key.color_count;
+    bound.last_ufloat_colors = key.ufloat_colors;
+}
+
+VkPipeline graphics_pipeline(const PipelineKey& incoming, const ProgramLayout& layout) {
     CpuReplayScope cpu_scope(CpuReplayStage::Pipelines);
+    const auto* vertex=resident_pipeline_shader(incoming.vs);
+    const auto* fragment=resident_pipeline_shader(incoming.fs);
+    std::optional<PipelineKey> resolved;
+    if(vertex!=incoming.vs||fragment!=incoming.fs){
+        resolved=incoming;resolved->vs=vertex;resolved->fs=fragment;
+    }
+    const PipelineKey& key=resolved?*resolved:incoming;
     // By the key's bytes, but hashed (nvn_pipeline.h) instead of a ~700-byte std::string built and compared down a
     // tree per draw; and the last entry first: consecutive draws mostly share their state.
     using Key = ByteKey<sizeof(PipelineKey)>;
     // A bounded LRU retains frequently used plaza/ink pipelines across less common draws.
     // Retired pipelines still follow the existing in-flight-submit grace period below.
-    static const size_t cap = [] {
-        const char* e = std::getenv("NX_PIPE_CAP");
-        return e ? size_t(std::strtoul(e, nullptr, 10)) : size_t(2048);
-    }();
+    static const size_t cap = pipeline_capacity();
     static PipelineLru<Key,VkPipeline,ByteKeyHash> cache(cap);
     static uint64_t evicted = 0;
+    static const bool diff_env = std::getenv("NX_PIPE_DIFF") != nullptr;
+    struct FastEds3Key {
+        const ShaderInfo* vs = nullptr;
+        const ShaderInfo* fs = nullptr;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        uint32_t topology = 0;
+        uint32_t color_count = 0;
+        VkFormat depth_format = VK_FORMAT_UNDEFINED;
+        uint32_t alpha_test = 0;
+        uint32_t int_kinds_packed = 0;
+        VkFormat color_formats[8]{};
+        bool operator==(const FastEds3Key& o) const { return std::memcmp(this, &o, sizeof(*this)) == 0; }
+    };
+    struct FastEds3Slot {
+        uint64_t evicted_gen = UINT64_MAX;
+        FastEds3Key key{};
+        VkPipeline pipe = VK_NULL_HANDLE;
+    };
+    static constexpr size_t kFastEds3Slots = 4096;
+    static FastEds3Slot fast_eds3_cache[kFastEds3Slots];
+    const bool use_fast_eds3 = !diff_env && vk_dynamic_pipeline_state() && fast6_eds3().feature_bits() == 0x7Fu;
+    FastEds3Key fast_key{};
+    uint32_t fast_idx = 0;
+    if (use_fast_eds3) {
+        fast_key.vs = key.vs;
+        fast_key.fs = key.fs;
+        fast_key.layout = layout.layout;
+        fast_key.topology = key.topology;
+        fast_key.color_count = key.color_count;
+        fast_key.depth_format = key.depth_format;
+        const uint32_t af = alpha_function(key.color.alpha_test);
+        fast_key.alpha_test = (af == 8) ? 0u : af;
+        if (key.vs) {
+            uint32_t packed = 0;
+            for (const ShaderIo& input : key.vs->refl.inputs) {
+                if (input.location < 16 && input.location < key.attrib_count)
+                    packed |= (uint32_t(vertex_int_kind(key.attribs[input.location].format)) & 3u) << (input.location * 2);
+            }
+            fast_key.int_kinds_packed = packed;
+        }
+        for (uint32_t i = 0; i < key.color_count && i < 8; ++i) fast_key.color_formats[i] = key.color_formats[i];
+        uint64_t fh = hash_bytes(reinterpret_cast<const unsigned char*>(&fast_key), sizeof(fast_key));
+        fast_idx = uint32_t((fh ^ (fh >> 16)) & (kFastEds3Slots - 1));
+        const FastEds3Slot& fs_slot = fast_eds3_cache[fast_idx];
+        if (fs_slot.evicted_gen == evicted && fs_slot.pipe != VK_NULL_HANDLE && fs_slot.key == fast_key) {
+            if (host_stats_on()) g_host_stats.pipe_hits.fetch_add(1, std::memory_order_relaxed);
+            return fs_slot.pipe;
+        }
+    }
     // PATCH-PIPE-DIFF (NX_PIPE_DIFF): which key field made this draw a new pipeline? On a miss the key is compared
     // with the last key any draw used (not the last miss: between two misses many state changes pass by and the first
     // differing byte says little).
@@ -790,6 +1552,8 @@ VkPipeline graphics_pipeline(const PipelineKey& key, const ProgramLayout& layout
     };
     if (const auto* found=cache.find(k)) {
         note_used();
+        if (use_fast_eds3 && *found != VK_NULL_HANDLE)
+            fast_eds3_cache[fast_idx] = {evicted, fast_key, *found};
         if (host_stats_on()) g_host_stats.pipe_hits.fetch_add(1, std::memory_order_relaxed);
         return *found;
     }
@@ -906,7 +1670,8 @@ VkPipeline graphics_pipeline(const PipelineKey& key, const ProgramLayout& layout
         st.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         st.stage = VkShaderStageFlagBits(stage_bit(s->stage));
         st.module = module_of(s, s == key.vs ? int_kinds : nullptr, s == key.fs ? unwritten : 0,
-                             s == key.fs ? output_kinds : nullptr);
+                             s == key.fs ? output_kinds : nullptr,
+                             s == key.fs ? alpha_function(key.color.alpha_test) : 8);
         st.pName = "main";
     }
 
@@ -966,8 +1731,7 @@ VkPipeline graphics_pipeline(const PipelineKey& key, const ProgramLayout& layout
     // Polygon offset: NVNpolygonOffsetEnable has a bit per polygon mode (POINT 1, LINE 2, FILL 4; modes are POINT 0,
     // LINE 1, FILL 2), and the bit of the mode drawn with decides. Factor, units and clamp are dynamic (SetDepthBias
     // at each draw, nvn_raster.cpp): the game sets them on the command buffer, not in the state object.
-    uint32_t offset_bit = key.polygon.mode <= 2 ? 1u << key.polygon.mode : 4u;
-    rs.depthBiasEnable = key.polygon.offset_enables & offset_bit || equal_slack_pass(key.depth) ? VK_TRUE : VK_FALSE;
+    rs.depthBiasEnable = pipeline_depth_bias(key);
 
     VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
@@ -978,32 +1742,7 @@ VkPipeline graphics_pipeline(const PipelineKey& key, const ProgramLayout& layout
     if (key.alpha_to_coverage)
         log("nvn/vk: alpha to coverage%s: fs %s", no_a2c ? " (off)" : "", key.fs ? key.fs->hash.c_str() : "-");
 
-    VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-    bool has_depth = key.depth_format != VK_FORMAT_UNDEFINED;
-    ds.depthTestEnable = has_depth && key.depth.depth_test;
-    ds.depthWriteEnable = has_depth && key.depth.depth_write;
-    ds.depthCompareOp = vk_compare(key.depth.depth_func);
-    // Native Vulkan must honor EQUAL: Splatoon's invisible terrain discards its
-    // unpainted depth pre-pass, so accepting nearer colour fragments reveals the
-    // hidden mesh. Keep the older Metal precision workaround on that backend only.
-#if defined(__APPLE__)
-    if (key.depth.depth_func == 3 && !key.depth.depth_write) {
-        // PATCH-EQUAL-ALWAYS: NX_EQUAL_ALWAYS=1 ignores the pre-pass depth entirely (temporary diagnostic).
-        static const bool equal_always = std::getenv("NX_EQUAL_ALWAYS") != nullptr;
-        ds.depthCompareOp = equal_always ? VK_COMPARE_OP_ALWAYS : VK_COMPARE_OP_LESS_OR_EQUAL;
-    }
-#endif
-    // PATCH-NO-STENCIL: NX_NO_STENCIL=1 drops the stencil test everywhere (temporary diagnostic).
-    static const bool no_stencil = std::getenv("NX_NO_STENCIL") != nullptr;
-    ds.stencilTestEnable = has_depth && key.depth.stencil_test && !no_stencil;
-    VkStencilOpState* faces[2] = {&ds.front, &ds.back};
-    for (int f = 0; f < 2; f++) {
-        faces[f]->failOp = vk_stencil_op(key.depth.stencil_fail[f]);
-        faces[f]->depthFailOp = vk_stencil_op(key.depth.depth_fail[f]);
-        faces[f]->passOp = vk_stencil_op(key.depth.depth_pass[f]);
-        faces[f]->compareOp = vk_compare(key.depth.stencil_func[f]);
-        faces[f]->compareMask = faces[f]->writeMask = 0xFF;  // dynamic: SetStencilValueMask / SetStencilMask
-    }
+    auto ds = pipeline_depth_state(key);
 
     VkPipelineColorBlendAttachmentState att[8]{};
     for (uint32_t k = 0; k < key.color_count; k++) {
@@ -1046,6 +1785,17 @@ VkPipeline graphics_pipeline(const PipelineKey& key, const ProgramLayout& layout
     VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
     dy.dynamicStateCount = uint32_t(sizeof dyn / sizeof dyn[0]);
     dy.pDynamicStates = dyn;
+    if(vk_dynamic_pipeline_state()){
+        // [FAST6-EDS3] Includes EDS3 + VK_DYNAMIC_STATE_VERTEX_INPUT_EXT when enabled.
+        const Fast6Eds3State& eds3 = fast6_eds3();
+        if (eds3.dynamic_state_count) {
+            dy.dynamicStateCount = eds3.dynamic_state_count;
+            dy.pDynamicStates = eds3.dynamic_states;
+        } else {
+            dy.dynamicStateCount=uint32_t(std::size(pipeline_dynamic_states));
+            dy.pDynamicStates=pipeline_dynamic_states;
+        }
+    }
 
     VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
     ri.colorAttachmentCount = key.color_count;
@@ -1060,7 +1810,7 @@ VkPipeline graphics_pipeline(const PipelineKey& key, const ProgramLayout& layout
         ci.pNext = nullptr, ci.renderPass = compatible_render_pass(key.color_count, key.color_formats, key.depth_format);
     ci.stageCount = nstages;
     ci.pStages = stages;
-    ci.pVertexInputState = &vi;
+    ci.pVertexInputState = fast6_eds3().vertex_input ? nullptr : &vi;  // [FAST6-EDS3]
     ci.pInputAssemblyState = &ia;
     ci.pViewportState = &vp;
     ci.pRasterizationState = &rs;
@@ -1073,9 +1823,12 @@ VkPipeline graphics_pipeline(const PipelineKey& key, const ProgramLayout& layout
     feedback.attach(ci); // keeps the dynamic-rendering or existing extension chain
     VkPipeline p = VK_NULL_HANDLE;
     const uint64_t t0 = plat::monotonic_ns();
+    gpl_prewarm_drain_completed();
     auto& libraries = graphics_pipeline_libraries();
     const auto previous_libraries = libraries.stats();
-    VkResult made = libraries.create(pipeline_cache(), ci, &p);
+    const auto shared_cache = pipeline_cache();
+    const auto library_caches = pipeline_library_caches(shared_cache);
+    VkResult made = libraries.create(shared_cache, ci, &p, &library_caches);
     if (made == VK_ERROR_DEVICE_LOST) gpu_hung("graphics pipeline creation");
     if (libraries.stats().failed != previous_libraries.failed)
         log("nvn/vk: pipeline library creation/link failed; using monolithic pipelines for this session");
@@ -1087,6 +1840,30 @@ VkPipeline graphics_pipeline(const PipelineKey& key, const ProgramLayout& layout
     }
     const uint64_t elapsed = plat::monotonic_ns() - t0;
     note_pipeline_created(elapsed);
+    // Slow-build attribution does not require verbose per-pipeline feedback.
+    // ponytail: first 128 builds >=5 ms; counters continue after log saturation.
+    static unsigned slow_build_logs = 0;
+    if(elapsed>=5000000 && slow_build_logs<=128){
+        if(slow_build_logs++==128)log("nvn/vk: slow pipeline attribution log limit reached; phase counters continue");
+        else{
+            const auto& stats=libraries.stats();
+            double ms[6]{};unsigned calls[6]{};
+            for(unsigned n=0;n<6;++n){
+                ms[n]=double(stats.create_ns[n]-previous_libraries.create_ns[n])/1e6;
+                calls[n]=unsigned(stats.create_calls[n]-previous_libraries.create_calls[n]);
+            }
+            const auto valid=[&](unsigned n){return unsigned(stats.feedback_valid[n]-previous_libraries.feedback_valid[n]);};
+            const auto hit=[&](unsigned n){return unsigned(stats.feedback_hits[n]-previous_libraries.feedback_hits[n]);};
+            const auto driver_ms=[&](unsigned n){return double(stats.feedback_ns[n]-previous_libraries.feedback_ns[n])/1e6;};
+            log("PIPEBUILD f=%llu total=%.3fms vi=%.3f/%u pre=%.3f/%u fs=%.3f/%u out=%.3f/%u link=%.3f/%u mono=%.3f/%u reused=%llu result=%d vs=%s fs=%s parallel=%llu pre_cache=%u/%u pre_driver=%.3fms fs_cache=%u/%u fs_driver=%.3fms",
+                (unsigned long long)nx::g_frame.load(),double(elapsed)/1e6,
+                ms[0],calls[0],ms[1],calls[1],ms[2],calls[2],ms[3],calls[3],ms[4],calls[4],ms[5],calls[5],
+                (unsigned long long)(stats.reused-previous_libraries.reused),int(made),
+                key.vs?key.vs->hash.c_str():"-",key.fs?key.fs->hash.c_str():"-",
+                (unsigned long long)(stats.parallel_pairs-previous_libraries.parallel_pairs),
+                hit(1),valid(1),driver_ms(1),hit(2),valid(2),driver_ms(2));
+        }
+    }
     if (feedback.enabled) {
         Key recipe = k;
         std::memset(recipe.b + offsetof(PipelineKey, vs), 0, sizeof(key.vs));
@@ -1109,6 +1886,8 @@ VkPipeline graphics_pipeline(const PipelineKey& key, const ProgramLayout& layout
     });
     if (evicted && evicted%500==0)
         log("nvn/vk: pipeline cache at its cap (%zu): %llu evicted, %zu live",cap,(unsigned long long)evicted,cache.size());
+    if (use_fast_eds3 && p != VK_NULL_HANDLE)
+        fast_eds3_cache[fast_idx] = {evicted, fast_key, p};
     if(p)pipeline_recipe_record(key,layout);
     return p;
 }
@@ -1116,7 +1895,7 @@ VkPipeline graphics_pipeline(const PipelineKey& key, const ProgramLayout& layout
 // ---- sampled textures -------------------------------------------------------------------------------------------------
 
 // Pending nvnTextureWriteTexels regions go to the image (a transfer: outside render passes).
-void apply_texel_writes(VkCommandBuffer cb, Texture& t, GpuImage& img) {
+void apply_texel_writes(VkCommandBuffer cb, Texture& t, GpuImage& img, uint64_t texture) {
     // Nothing queued (nearly always): no lock. Every sampled texture of every draw comes here, and taking the
     // registry lock alone also invalidated every thread's get<T> cache each time (docs/nvn/PERF-PLAN.md).
     if (!t.has_writes.load(std::memory_order_acquire)) return;
@@ -1127,9 +1906,9 @@ void apply_texel_writes(VkCommandBuffer cb, Texture& t, GpuImage& img) {
         t.has_writes.store(false, std::memory_order_release);
     }
     if (writes.empty()) return;
+    invalidate_resolved_texture(texture);
     img.texels = true;
     VkImageLayout back = img.layout;
-    transition(cb, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     bool is3d = img.view_type == VK_IMAGE_VIEW_TYPE_3D;
     for (const auto& w : writes) {
         if (w.level >= img.levels) continue;
@@ -1142,6 +1921,8 @@ void apply_texel_writes(VkCommandBuffer cb, Texture& t, GpuImage& img) {
                               w.level, is3d ? 0 : std::min(w.z, img.layers - 1), is3d ? 1 : std::min(w.d, img.layers)};
         r.imageOffset = {int32_t(w.x), int32_t(w.y), is3d ? int32_t(w.z) : 0};
         r.imageExtent = {w.w, w.h, is3d ? w.d : 1};
+        // Queued regions can overlap. Order each write, not just the batch's first.
+        transition(cb, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         p_vkCmdCopyBufferToImage(cb, u.buffer, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
     }
     if (back != VK_IMAGE_LAYOUT_UNDEFINED) transition(cb, img, back);
@@ -1159,10 +1940,11 @@ void pipeline_begin_submit() {
             (unsigned long long)libraries.fallback,(unsigned long long)libraries.failed);
         last_key_report=frame;
     }
+    gpl_prewarm_pump();
     // Pipeline creation is synchronous under gpu_lock. At this boundary no
-    // create info can still name a module. Vulkan permits module destruction
-    // while its compiled pipelines (including libraries) remain in use.
-    const size_t removed = g_shader_modules.trim(shader_module_cap(), [](VkShaderModule module) {
+    // create info can still name a module unless background GPL prewarm workers
+    // are compiling it; skip module eviction while prewarm jobs are in flight.
+    const size_t removed = gpl_prewarm_busy() ? 0 : g_shader_modules.trim(shader_module_cap(), [](VkShaderModule module) {
         g_feedback_module_code.erase(module);
         p_vkDestroyShaderModule(vk_device(), module, nullptr);
     });
@@ -1185,17 +1967,28 @@ void pipeline_begin_submit() {
 
 uint64_t g_not_ready[6];  // why sampled_ready said no: no image, dirty, texel writes, rendered, not uploaded, layout
 
-bool sampled_ready_image(uint64_t texture, GpuImage*& image) { // PATCH-SAMPLED-IMAGE-REUSE
+bool sampled_ready_image_known(uint64_t texture, Texture* t, GpuImage*& image) {
     CpuReplayScope cpu_scope(CpuReplayStage::TextureReady);
-    Texture* t = get<Texture>(texture);
     // Registered descriptors may borrow an image owned by image_of's storage cache.
     // Their metadata deliberately does not keep a strong image reference.
-    image = t ? image_of(texture) : nullptr;
+    image = t ? image_of_known(texture, t) : nullptr;
     if (!image) return g_not_ready[0]++, false;
     // Before the dirty test below, and therefore before gather_textures decides on kNeedBreak: this is the fix for
-    // the in-pass upload (docs/IN_PASS_UPLOAD.md). Per frame, with a full content hash, as it was.
-    check_atlas_content(*t, texture, *image);
-    check_linear_content(*t, *image);
+    // the in-pass upload (docs/IN_PASS_UPLOAD.md). On Windows with hardware MEM_WRITE_WATCH active, skip the 8 MiB
+    // CPU byte-scan in check_atlas_content/check_linear_content whenever zero pages of the texture were written.
+    bool skip_cpu_hash = false;
+    if ((image->alpha_from_r || t->stride) && !image->rendered && image->uploaded &&
+        t->memory && t->storage_size >= 16384 && t->storage_size <= (32ull << 20) &&
+        nx::plat::write_watch_enabled() && !t->dirty) {
+        const uint32_t cur_ep = g_ww_submit_epoch.load(std::memory_order_relaxed);
+        const uint64_t frame = nx::g_frame.load(std::memory_order_relaxed);
+        skip_cpu_hash = nx::plat::write_watch_texture_clean(
+            reinterpret_cast<uintptr_t>(t->memory), t->storage_size, cur_ep, frame);
+    }
+    if (!skip_cpu_hash) {
+        check_atlas_content(*t, texture, *image);
+        check_linear_content(*t, *image);
+    }
     if (t->dirty && !image->rendered) return g_not_ready[1]++, false;
     if (t->has_writes.load(std::memory_order_acquire)) return g_not_ready[2]++, false;  // no lock (nvn.h)
     const GpuImage& img = *image;
@@ -1203,6 +1996,10 @@ bool sampled_ready_image(uint64_t texture, GpuImage*& image) { // PATCH-SAMPLED-
                            : img.uploaded && img.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     if (!ok) g_not_ready[img.rendered ? 3 : !img.uploaded ? 4 : 5]++;
     return ok;
+}
+
+bool sampled_ready_image(uint64_t texture, GpuImage*& image) { // PATCH-SAMPLED-IMAGE-REUSE
+    return sampled_ready_image_known(texture, get<Texture>(texture), image);
 }
 
 bool sampled_ready(uint64_t texture) {
@@ -1266,13 +2063,19 @@ void check_atlas_content(Texture& t, uint64_t guest, const GpuImage& image) {
     // exactly the way the two dirty detectors did before this change.
     static std::mutex atlas_lock;
     static std::map<uint64_t, std::pair<uint64_t, uint64_t>> atlas_sig;  // texture: {frame checked, signature}
-    const uint64_t frame = nx::g_frame.load();
+    const uint64_t frame = nx::g_frame.load(std::memory_order_relaxed);
+    // [FAST6] Lock-free thread-local skip when this atlas was already checked on this frame.
+    struct AtlasChecked { uint64_t guest = 0, frame = UINT64_MAX; };
+    static thread_local AtlasChecked tls_checked[16];
+    AtlasChecked& slot = tls_checked[((guest >> 4) ^ (guest >> 12)) & 15u];
+    if (slot.guest == guest && slot.frame == frame) return;
     bool check = false;
     {
         std::lock_guard lk(atlas_lock);
         auto& e = atlas_sig[guest];
         if (e.first != frame) { e.first = frame; check = true; }
     }
+    slot = {guest, frame};
     if (!check) return;
     const uint8_t* p = reinterpret_cast<const uint8_t*>(t.memory);
     uint64_t h = 1469598103934665603ull;
@@ -1289,11 +2092,16 @@ void check_atlas_content(Texture& t, uint64_t guest, const GpuImage& image) {
     }
 }
 
-GpuImage* ensure_contents(VkCommandBuffer cb, uint64_t texture) {
+static GpuImage* ensure_contents_known(VkCommandBuffer cb, uint64_t texture, Texture* t) {
     CpuReplayScope cpu_scope(CpuReplayStage::TextureContents);
-    Texture* t = get<Texture>(texture);
-    GpuImage* img = t ? image_of(texture) : nullptr;
+    GpuImage* img = t ? image_of_known(texture, t) : nullptr;
     if (!img) return nullptr;
+    // [FAST6] Common hot path: already uploaded, clean, no pending CPU texel writes, initialized layout.
+    if ((img->rendered || (img->uploaded && !t->dirty)) &&
+        !t->has_writes.load(std::memory_order_acquire) &&
+        img->layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+        return img;
+    }
     const TextureDirtyRange range = consume_texture_dirty(t->dirty, t->dirty_lo, t->dirty_hi);
     const bool dirty = range.dirty;
     const uint64_t dirty_lo = range.lo, dirty_hi = range.hi;
@@ -1342,7 +2150,7 @@ GpuImage* ensure_contents(VkCommandBuffer cb, uint64_t texture) {
         // Preserve the uploaded channels. Missing atlas copies are handled by retaining the
         // copy command's descriptors, not by replacing zero texels with opaque white.
     }
-    apply_texel_writes(cb, *t, *img);
+    apply_texel_writes(cb, *t, *img, texture);
     if (img->layout == VK_IMAGE_LAYOUT_UNDEFINED) {  // never written: black, not garbage
         transition(cb, *img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         VkImageSubresourceRange r{img->aspect, 0, img->levels, 0, img->layers};
@@ -1355,11 +2163,16 @@ GpuImage* ensure_contents(VkCommandBuffer cb, uint64_t texture) {
     return img;
 }
 
+GpuImage* ensure_contents(VkCommandBuffer cb, uint64_t texture) {
+    return ensure_contents_known(cb, texture, get<Texture>(texture));
+}
+
 VkImageView sampled_view(VkCommandBuffer cb, uint64_t texture, const ImageShape& shape, const ViewInfo* view,
                          VkImageLayout* layout, GpuImage** image) {
     CpuReplayScope cpu_scope(CpuReplayStage::TextureView);
     *layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    GpuImage* img = ensure_contents(cb, texture);
+    Texture* t = get<Texture>(texture);
+    GpuImage* img = ensure_contents_known(cb, texture, t);
     // The image is reported only when the view returned is one OF ITS subresources: every dummy return below is a
     // 1x1 stand-in in its own image, whose layout is SHADER_READ_ONLY and has nothing to do with img's. Reporting img
     // for a dummy made bind_sets declare GENERAL for a SHADER_READ_ONLY view -- the same VUID in the other direction.
@@ -1380,7 +2193,7 @@ VkImageView sampled_view(VkCommandBuffer cb, uint64_t texture, const ImageShape&
     static const bool pool_any = std::getenv("NX_POOL_SWIZZLE_ANY") != nullptr;
     ViewInfo vi = view ? *view : ViewInfo{};
     if (!vi.has_swizzle && !vi.swizzle && !img->alpha_from_r)
-        if (Texture* t = get<Texture>(texture)) {
+        if (t) {
             uint32_t s = pool_any || !view ? t->pool_swizzle.load() : 0u;
             if (!s)
                 for (int k = 0; k < 4; k++) s |= uint32_t(std::min<uint8_t>(t->swizzle[k], 5)) << (8 * k);
@@ -1479,7 +2292,11 @@ VkImageView storage_view(VkCommandBuffer cb, uint64_t texture, const ImageShape&
     return d.view;
 }
 
+void fg_forget_image(VkImage image);
+
 void forget_image_views(const GpuImage& img) {
+    fg_forget_image(img.image);
+    invalidate_resolved_texture_image(&img);
     // The caches are ordered by image first: its views are one run from the smallest key with that image (this was
     // a scan of every cached view per destroyed texture, a visible share of the replay time).
     auto drop = [&](auto& cache, auto lowest) {

@@ -27,3 +27,5 @@ from patch_resolution import apply as apply_resolution
 apply_resolution()
 from patch_yaz0_guard import apply as apply_yaz0_guard
 apply_yaz0_guard()
+from patch_ai_observe import apply as apply_ai_observe
+apply_ai_observe()

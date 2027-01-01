@@ -16,8 +16,11 @@
 #include "image_memory_cache.h"
 #include "image_caps_cache.h"
 #include "platform.h"
+#include "reflection_scene_capture.h"
 
 namespace nx::nvn {
+void invalidate_resolved_textures();
+void invalidate_resolved_texture_image(const GpuImage* img);
 
 using namespace nx::vk;
 
@@ -50,6 +53,7 @@ void release_bulk_image_memory(VkDeviceMemory memory) { image_memory_cache().ret
 size_t retirement_idle_count(){return image_memory_cache().cached_count();}
 uint64_t retirement_idle_bytes(){return image_memory_cache().cached_bytes();}
 void release_image_memory(VkDeviceMemory memory) { image_memory_cache().retire(memory); }
+size_t flush_pending_image_memory_frees(size_t max_count) { return image_memory_cache().flush_pending(max_count); }
 void discard_image_memory(VkDeviceMemory memory) { image_memory_cache().discard(memory); }
 void image_memory_report() {
     log("memory owners: image native allocations %llu KiB (%llu images), idle allocations %llu KiB (%zu entries); GPU allocations can overlap process private accounting",
@@ -230,6 +234,16 @@ static auto& synthetic_targets() { static std::map<TargetKey, Target> seen; retu
 struct HeldImage { std::shared_ptr<GpuImage> image; uint64_t used = 0; };
 static auto& descriptor_images() { static std::map<StorageKey, HeldImage> held; return held; }
 static uint64_t g_image_residency_epoch = 0;
+
+// Lock-free O(1) touch table updated once per frame per active texture hit in tex_resolve_cache
+// so cached_image_expired() does not falsely expire and re-churn actively sampled textures every 3 frames.
+struct TouchSlot { const GpuImage* img = nullptr; uint64_t frame = 0; };
+static std::array<TouchSlot, 16384> g_touch_table{};
+static uint64_t touched_frame_of(const GpuImage* img) {
+    const uintptr_t h = (reinterpret_cast<uintptr_t>(img) >> 4) * 0x9E3779B97F4A7C15ull;
+    const TouchSlot& s = g_touch_table[(h >> 50) & 16383u];
+    return s.img == img ? s.frame : 0;
+}
 // Descriptor-copy fields are fixed after publication except the pool swizzle.
 // Repeated calls for that descriptor need no reconstructed storage key. Entries
 // borrow the same map nodes as before and are cleared before every erase.
@@ -316,8 +330,14 @@ Texture* synthetic_target(uint64_t guest) {
 
 }  // namespace
 
-static GpuImage* image_of_impl(uint64_t guest) {
-    Texture* t = get<Texture>(guest);
+void touch_descriptor_image(GpuImage* img, uint64_t frame) {
+    if (!img) return;
+    img->last_access_submit = g_image_residency_epoch;
+    const uintptr_t h = (reinterpret_cast<uintptr_t>(img) >> 4) * 0x9E3779B97F4A7C15ull;
+    g_touch_table[(h >> 50) & 16383u] = {img, frame};
+}
+
+static GpuImage* image_of_impl(uint64_t guest, Texture* t) {
     if (!t) t = synthetic_target(guest);  // PATCH-DEPTH-DESC-EMBEDDED
     if (!t) {
         // A copy of a texture's descriptor (agl::DrawContext holds its render targets that way): use the texture the
@@ -656,7 +676,8 @@ static GpuImage* image_of_impl(uint64_t guest) {
 }
 
 static bool cached_image_expired(const GpuImage& image, uint64_t used, uint64_t frame, uint64_t latest_write) {
-    if (frame <= used || frame - used <= 2) return false;
+    const uint64_t eff_used = std::max(used, touched_frame_of(&image));
+    if (frame <= eff_used || frame - eff_used <= 2) return false;
     // WriteTexels can be the sole copy of uploaded data too. It has no render
     // serial that proves replacement, so preserve it until its storage ends.
     if (image.texels && !image.rendered) return false;
@@ -665,9 +686,8 @@ static bool cached_image_expired(const GpuImage& image, uint64_t used, uint64_t 
     return !image.rendered || (image.rendered_at && image.rendered_at < latest_write);
 }
 
-static GpuImage* cached_image_of(uint64_t guest) {
-    Texture* t = get<Texture>(guest);
-    if (!t || !t->descriptor_copy) return image_of_impl(guest);
+static GpuImage* cached_image_of(uint64_t guest, Texture* t) {
+    if (!t || !t->descriptor_copy) return image_of_impl(guest, t);
 
     // Registrations and retained command lists own immutable metadata, not a native
     // allocation for every historical resolution. Keep current GPU contents across
@@ -693,6 +713,7 @@ static GpuImage* cached_image_of(uint64_t guest) {
             }
             while (first != last) {
                 if (cached_image_expired(*first->second.image, first->second.used, frame, latest_write)) {
+                    invalidate_resolved_texture_image(first->second.image.get());
                     retire_image(std::move(first->second.image));
                     first = held.erase(first);
                 } else {
@@ -728,7 +749,7 @@ static GpuImage* cached_image_of(uint64_t guest) {
         return it->second.image.get();
     }
     trace(key, DescriptorTraceOutcome::Uncached);  // record the miss before any nested image resolution
-    GpuImage* image = image_of_impl(guest);
+    GpuImage* image = image_of_impl(guest, t);
     if (image && t->image) {
         auto [it, inserted] = held.emplace(key, HeldImage{std::move(t->image), frame});
         hit = {key, &it->second, guest, t};
@@ -742,6 +763,15 @@ static void note_image_access(GpuImage& image, bool restored) {
     if (restored) image.paging_protect_until = g_image_residency_epoch + 120;
 }
 
+bool reflection_texture_source(uint64_t guest,ReflectionTextureSource& out){
+    auto* t=get<Texture>(guest);const auto* image=inspect_cached_image(guest);
+    if(!t||!image||image->rendered||image->texels||!image->uploaded||!(image->aspect&VK_IMAGE_ASPECT_COLOR_BIT)||
+       t->has_writes.load()||t->dirty.load()||!t->memory||!t->storage_size||t->storage_size>(2ull<<20)||t->memory>UINT64_MAX-t->storage_size||
+       !t->width||!t->height||t->width>4096||t->height>4096||t->samples>1||t->levels>16)return false;
+    out={};out.address=t->memory;out.bytes=t->storage_size;out.format=t->format;out.width=t->width;out.height=t->height;
+    out.depth=t->depth;out.levels=t->levels;out.target=t->target;out.flags=t->flags;out.stride=t->stride;out.block_height_gobs=t->block_height_gobs;
+    out.pool_swizzle=t->pool_swizzle.load();std::memcpy(out.swizzle,t->swizzle,4);return true;
+}
 const GpuImage* inspect_cached_image(uint64_t guest) {
     auto* texture=get<Texture>(guest);
     if(!texture)return nullptr;
@@ -757,14 +787,30 @@ const GpuImage* inspect_cached_image(uint64_t guest) {
     return found==held.end()?texture->image.get():found->second.image.get();
 }
 
-GpuImage* image_of(uint64_t guest) {
+std::shared_ptr<GpuImage> reflection_image_owner(uint64_t guest,const GpuImage* expected){
+    if(!expected||!expected->image||!expected->view||expected->backing_released)return {};
+    auto* texture=get<Texture>(guest);if(!texture)return {};
+    if(!texture->descriptor_copy)return texture->image.get()==expected?texture->image:nullptr;
+    StorageKey key{texture->memory,texture->format,texture->width,texture->height,
+        texture->depth,texture->levels,texture->target,texture->samples,
+        texture->format==1?texture->pool_swizzle.load():0};
+    const auto& held=descriptor_images();auto found=held.find(key);
+    const auto& owner=found==held.end()?texture->image:found->second.image;
+    return owner.get()==expected?owner:nullptr;
+}
+
+GpuImage* image_of_known(uint64_t guest, Texture* t) {
     CpuReplayScope cpu_scope(CpuReplayStage::ImageLookup);
-    GpuImage* image = cached_image_of(guest);
+    GpuImage* image = cached_image_of(guest, t);
     const bool restored = image && !image->image && image->disk_backing;
     if (restored && !restore_image_from_disk(*image))
         nx::fatal("nvn/vk: cannot restore preserved image backing; refusing to substitute empty GPU contents");
     if (image) note_image_access(*image, restored);
     return image;
+}
+
+GpuImage* image_of(uint64_t guest) {
+    return image_of_known(guest, get<Texture>(guest));
 }
 
 void maintain_image_residency() {
@@ -880,6 +926,7 @@ void image_pool_released(uint64_t memory, uint64_t size) {
     // Map nodes can disappear between presents at a pool's explicit lifetime
     // boundary. Invalidate the non-owning front cache before erasing any node.
     clear_descriptor_hits();
+    invalidate_resolved_textures();
     uint64_t descriptors = 0, synthetic = 0;
     auto& held = descriptor_images();
     for (auto it = held.lower_bound(StorageKey{memory});
@@ -930,7 +977,11 @@ std::vector<CachedImageOwner> cached_image_owners() {
 }
 
 void transition(VkCommandBuffer cb, GpuImage& img, VkImageLayout to) {
-    if (img.layout == to) return;
+    // Same-layout transitions are normally no-ops. TRANSFER_DST is the exception:
+    // a prior write (for example an upload) must still be ordered before a copy or
+    // blit overwrites the same subresource in that layout.
+    if (img.layout == to && to != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) return;
+    // Per-image resolved-texture cache validation checks img.layout directly in gather_textures().
     // A LOUD guard, not a silent one: a pipeline barrier with an image barrier is illegal inside a dynamic-rendering
     // instance (VUID-vkCmdPipelineBarrier-None-09553/09554), and both undefined behaviour and this project's history
     // say a swallowed check is worse than a loud one. Every layout change goes through here, so this is the choke

@@ -9,9 +9,117 @@
 #include "nvn_tiling.h"
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstring>
+#include <mutex>
+#include <thread>
 
 namespace nx::nvn {
+
+namespace {
+
+// Persistent 4-thread fork-join pool (3 worker threads + calling thread executes the last slice).
+class TilingWorkerPool {
+    static constexpr uint32_t kTotalThreads = 4;
+    static constexpr uint32_t kWorkers = kTotalThreads - 1;
+    std::mutex mu_;
+    std::condition_variable cv_work_;
+    std::condition_variable cv_done_;
+    std::thread workers_[kWorkers];
+    uint64_t gen_ = 0;
+    uint32_t count_ = 0;
+    void (*fn_)(uint32_t, uint32_t, void*) = nullptr;
+    void* ctx_ = nullptr;
+    std::atomic<uint32_t> active_{0};
+    bool stop_ = false;
+    bool started_ = false;
+
+    void worker_loop(uint32_t id) {
+        uint64_t seen = 0;
+        for (;;) {
+            void (*fn)(uint32_t, uint32_t, void*);
+            void* ctx;
+            uint32_t count;
+            {
+                std::unique_lock lk(mu_);
+                cv_work_.wait(lk, [&] { return stop_ || gen_ != seen; });
+                if (stop_) return;
+                seen = gen_;
+                fn = fn_;
+                ctx = ctx_;
+                count = count_;
+            }
+            const uint32_t b = uint32_t((uint64_t(count) * id) / kTotalThreads);
+            const uint32_t e = uint32_t((uint64_t(count) * (id + 1)) / kTotalThreads);
+            if (b < e) fn(b, e, ctx);
+            if (active_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::lock_guard lk(mu_);
+                cv_done_.notify_one();
+            }
+        }
+    }
+
+    void ensure_started() {
+        if (started_) return;
+        started_ = true;
+        for (uint32_t i = 0; i < kWorkers; ++i)
+            workers_[i] = std::thread([this, i] { worker_loop(i); });
+    }
+
+public:
+    ~TilingWorkerPool() {
+        if (!started_) return;
+        {
+            std::lock_guard lk(mu_);
+            stop_ = true;
+            cv_work_.notify_all();
+        }
+        for (uint32_t i = 0; i < kWorkers; ++i)
+            if (workers_[i].joinable()) workers_[i].join();
+    }
+
+    void run(uint32_t count, void (*fn)(uint32_t begin, uint32_t end, void* ctx), void* ctx) {
+        if (count <= 1) {
+            if (count == 1) fn(0, 1, ctx);
+            return;
+        }
+        static std::mutex call_mu;
+        std::unique_lock call_lk(call_mu, std::try_to_lock);
+        if (!call_lk.owns_lock()) {
+            // Re-entrant or concurrent caller: execute inline to avoid deadlock/contention.
+            fn(0, count, ctx);
+            return;
+        }
+        {
+            std::lock_guard lk(mu_);
+            ensure_started();
+            fn_ = fn;
+            ctx_ = ctx;
+            count_ = count;
+            active_.store(kWorkers, std::memory_order_release);
+            ++gen_;
+            cv_work_.notify_all();
+        }
+        const uint32_t b = uint32_t((uint64_t(count) * kWorkers) / kTotalThreads);
+        if (b < count) fn(b, count, ctx);
+        {
+            std::unique_lock lk(mu_);
+            cv_done_.wait(lk, [&] { return active_.load(std::memory_order_acquire) == 0; });
+        }
+    }
+};
+
+TilingWorkerPool& tiling_pool() {
+    static TilingWorkerPool pool;
+    return pool;
+}
+
+}  // namespace
+
+void tiling_parallel_for(uint32_t count, void (*fn)(uint32_t begin, uint32_t end, void* ctx), void* ctx) {
+    tiling_pool().run(count, fn, ctx);
+}
 
 namespace {
 
@@ -76,6 +184,35 @@ void deswizzle_block_linear(const uint8_t* src, uint8_t* dst, uint32_t width_blo
     const uint64_t block_row = block * gobs_x;                                     // a row of blocks
     const uint64_t slab = block_row * div_up(height_blocks, kGobHeight << bh_shift);  // block_depth slices
     const uint64_t slice = pitch * height_blocks;                                  // linear slice
+
+    const uint32_t gob_rows = (height_blocks + kGobHeight - 1) / kGobHeight;
+    if (depth == 1 && slice >= (256u << 10) && gob_rows >= 8) {
+        struct BandCtx {
+            const uint8_t* src;
+            uint8_t* dst;
+            uint32_t height_blocks;
+            uint32_t bh_shift, bh_mask;
+            uint64_t pitch, full_gobs, block, block_row;
+            uint32_t tail;
+        } ctx{src, dst, height_blocks, bh_shift, bh_mask, pitch, full_gobs, block, block_row, tail};
+        tiling_parallel_for(gob_rows, [](uint32_t g0, uint32_t g1, void* p) {
+            const auto& c = *static_cast<const BandCtx*>(p);
+            for (uint32_t gy = g0; gy < g1; ++gy) {
+                const uint32_t y = gy * kGobHeight;
+                const uint8_t* s = c.src + (gy >> c.bh_shift) * c.block_row + (uint64_t(gy & c.bh_mask) << 9);
+                uint8_t* d = c.dst + uint64_t(y) * c.pitch;
+                const uint32_t rows = std::min<uint32_t>(kGobHeight, c.height_blocks - y);
+                if (rows == kGobHeight) {
+                    for (uint64_t gx = 0; gx < c.full_gobs; gx++) copy_gob(s + gx * c.block, d + gx * kGobWidth, c.pitch);
+                } else {
+                    for (uint64_t gx = 0; gx < c.full_gobs; gx++)
+                        copy_gob_part(s + gx * c.block, d + gx * kGobWidth, c.pitch, rows, kGobWidth);
+                }
+                if (c.tail) copy_gob_part(s + c.full_gobs * c.block, d + c.full_gobs * kGobWidth, c.pitch, rows, c.tail);
+            }
+        }, &ctx);
+        return;
+    }
 
     for (uint32_t z = 0; z < depth; z++) {
         // Slices inside a block are whole column-of-GOBs apart: GOB (gy, gz) of a block is at (gz * bh + gy) * 512.
@@ -161,6 +298,25 @@ std::vector<LinearLevel> deswizzle_texture(const uint8_t* tiled, uint64_t tiled_
     // Level-major output (all layers of level 0, then of level 1, ...) while the source is layer-major: each
     // (level, layer) is still one contiguous source range, so the order of the walk does not matter for reads.
     for (const LinearLevel& l : t.levels) {
+        if (l.layer_size < (256u << 10) && t.linear_size >= (256u << 10) && t.layers >= 4) {
+            struct LayerCtx {
+                const uint8_t* tiled;
+                uint8_t* out;
+                uint64_t tiled_layer_stride;
+                const LinearLevel* level;
+                uint32_t bytes_per_block;
+            } ctx{tiled, linear_out.data(), t.tiled_layer_stride, &l, bytes_per_block};
+            tiling_parallel_for(t.layers, [](uint32_t l0, uint32_t l1, void* p) {
+                const auto& c = *static_cast<const LayerCtx*>(p);
+                for (uint32_t layer = l0; layer < l1; ++layer) {
+                    deswizzle_block_linear(c.tiled + layer * c.tiled_layer_stride + c.level->tiled_offset,
+                                           c.out + c.level->offset + layer * c.level->layer_size,
+                                           c.level->width_blocks, c.level->height_blocks, 1,
+                                           c.bytes_per_block, c.level->block_height_gobs, 1);
+                }
+            }, &ctx);
+            continue;
+        }
         for (uint32_t layer = 0; layer < t.layers; layer++) {
             deswizzle_block_linear(tiled + layer * t.tiled_layer_stride + l.tiled_offset,
                                    linear_out.data() + l.offset + layer * l.layer_size, l.width_blocks,

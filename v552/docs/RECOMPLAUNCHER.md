@@ -1,4 +1,4 @@
-# RecompLauncher integration — PC v1.0.6
+# RecompLauncher integration — PC v1.0.7
 
 The local build exposes **Diagnostics → Descriptor input validation** (Off by
 default). Its research mode compares the original buffer-descriptor outputs;
@@ -78,7 +78,8 @@ Choose **Game Settings → General → Game language** before pressing Play. The
 selection is saved by RecompLauncher and applies on the next launch; English (US)
 is the default. Available choices match the USA dump's message assets: English
 (US/UK), French (France/Canada), Spanish (Spain/Latin America), Japanese, German,
-Italian, Dutch and Russian. This does not add translations or change save data.
+Italian, Dutch and Russian, plus the optional **Tiếng Việt** (Vietnamese) UI/HUD
+Phase 1 overlay with `.bfotf` font glyph support. This does not change save data.
 
 The game page exposes window mode, dynamic resolution, ultrawide, FPS/RAM overlay,
 Switch Pro input, mouse aiming and twenty keyboard/mouse actions. Native binding

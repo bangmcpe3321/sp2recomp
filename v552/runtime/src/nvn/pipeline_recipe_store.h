@@ -34,6 +34,7 @@ private:
     }
 public:
     const std::vector<Record>& records()const{return records_;}
+    bool contains(const Record& record)const{return keys_.find(key(record))!=keys_.end();}
     static bool valid(const Record& r){
         const bool fragment=std::any_of(r.fragment.begin(),r.fragment.end(),[](char c){return c!=0;});
         return hex(r.vertex.data(),16)&&hex(r.vertex_digest.data(),40)&&

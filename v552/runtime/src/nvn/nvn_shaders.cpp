@@ -15,6 +15,7 @@
 #include <cstring>
 // NX_SHADER_STORAGE_BEGIN
 #include "packed_shader_words.h"
+#include "module_variant_cache.h"
 // NX_SHADER_STORAGE_END
 
 #ifndef NX_SHADERS_STANDALONE
@@ -251,7 +252,8 @@ struct ShaderStorage {
 };
 // Same lifetime as the immutable shader records, including worker shutdown.
 static ShaderStorage& shader_storage(){static auto* value=new ShaderStorage;return *value;}
-static void retain_shader_code(ShaderInfo& shader){
+void retain_shader_code(ShaderInfo& shader){
+    try{module_variant_prime(&shader);}catch(const std::bad_alloc&){/* First use retains the original digest fallback. */}
 #ifdef _WIN32
     static const bool enabled=[] {const char* e=std::getenv("NX_SHADER_COMPACT");return !e||e[0]!='0';}();
     if(!enabled)return;
@@ -275,6 +277,17 @@ std::vector<uint32_t> shader_words(const ShaderInfo* shader){
     std::vector<uint32_t> result;
     if(!packed->restore(result))nx::fatal("nvn: compressed CPU shader backing failed integrity check: %s",shader->hash.c_str());
     return result;
+}
+uint64_t retained_shader_bytes(const ShaderInfo* shader){
+    auto& storage=shader_storage();std::lock_guard guard(storage.lock);
+    auto found=storage.entries.find(shader);
+    return found==storage.entries.end()?shader->spirv.size()*sizeof(uint32_t):found->second->resident_bytes();
+}
+void release_retained_shader_code(const ShaderInfo* shader){
+    module_variant_forget(shader);
+    auto& storage=shader_storage();std::lock_guard guard(storage.lock);
+    auto found=storage.entries.find(shader);if(found==storage.entries.end())return;
+    storage.original-=found->second->original_bytes();storage.resident-=found->second->resident_bytes();storage.entries.erase(found);
 }
 // NX_SHADER_STORAGE_END
 uint64_t written_storage_bindings(const ShaderInfo* s);

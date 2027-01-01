@@ -235,6 +235,8 @@ static void stall_sampler(void*) {
     static const int native_every = native_env ? std::atoi(native_env) : 0;
     uint64_t native_at = plat::monotonic_ns() + uint64_t(native_every) * 1'000'000ull;
     std::map<std::pair<uint64_t, uint64_t>, uint32_t> hits;  // (thread id, guest lr) -> samples
+    const bool transition_native=[](){const char* e=std::getenv("NX_TRANSITION_NATIVE_TRACE");return e&&e[0]=='1'&&!e[1];}();
+    bool native_captured=false;unsigned native_captures=0;
     for (;;) {
         plat::sleep_ns(5'000'000);
         {
@@ -265,6 +267,7 @@ static void stall_sampler(void*) {
         uint64_t f = g_frame, now = plat::monotonic_ns();
         if (dump_at && now >= dump_at) dump_threads(), dump_at = 0;
         if (f != last_frame || plat::window_minimized()) {
+            native_captured=false;
             uint64_t ms = (now - since) / 1'000'000;
             // PATCH-NATIVE-CENSUS: with NX_NATIVE_LOG=1 a stall also asks the OS which HOST threads used CPU: the
             // guest sampler cannot see the runtime's own threads, and a spin in one of them looks exactly like this.
@@ -291,6 +294,17 @@ static void stall_sampler(void*) {
             continue;
         }
         if (!f || now - since < 60'000'000) continue;
+        if(transition_native&&!native_captured&&native_captures<16&&f>=1000&&now-since>=100'000'000ull){
+            {std::lock_guard al(g_all_lock);
+                for(auto& weak:g_all)if(auto t=weak.lock();t&&t->started&&!t->exited&&t->host_tid)
+                    plat::native_thread_note(int32_t(t->host_tid),describe(t->entry).c_str());}
+            native_captured=true;++native_captures;
+            log("transition native: frame %llu, no frame for %.1f ms, 20 ms host CPU capture %u/16; diagnostic only",
+                (unsigned long long)f,double(now-since)/1e6,native_captures);
+            // No guest-state locks are held across sampling or thread suspension.
+            plat::native_threads_report(20);
+            continue;
+        }
         std::lock_guard al(g_all_lock);
         // PATCH-NATIVE-CENSUS: remember what each sampled thread is (its entry point), so a census line saying
         // "g52 used a core" is followed by "g52 is Describe(entry)" and the host pc it sat at.
@@ -308,7 +322,7 @@ static bool stall_sampler_requested() {
     // Sampling all guest threads every 5 ms is a diagnostic, especially costly during a real stall.
     // Normal play keeps the 1 Hz hang watchdog, without sampling locks or per-thread stall reports.
     if (const char* e=std::getenv("NX_STALL_SAMPLER")) return std::atoi(e)!=0;
-    return std::getenv("NX_THREAD_DUMP_AT") || std::getenv("NX_CPU_LOG") || std::getenv("NX_NATIVE_LOG");
+    return std::getenv("NX_THREAD_DUMP_AT") || std::getenv("NX_CPU_LOG") || std::getenv("NX_NATIVE_LOG") || std::getenv("NX_TRANSITION_NATIVE_TRACE");
 }
 void kernel_init() {
     plat::start_thread(watchdog, nullptr, 1ull << 20);

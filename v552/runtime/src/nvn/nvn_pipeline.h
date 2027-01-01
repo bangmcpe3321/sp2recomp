@@ -105,6 +105,10 @@ bool studio_sig_on();
 void studio_sig_note(uint64_t frame, uint64_t colour, const char* vs, const char* fs);
 void studio_sig_log(uint64_t frame);
 VkPipeline graphics_pipeline(const PipelineKey& key, const ProgramLayout& layout);
+struct PipelineDynamicState;
+void graphics_dynamic_state(VkCommandBuffer cb, const PipelineKey& key, PipelineDynamicState& bound);
+// Device setup owns command resolution; no lookup or failure inside a draw.
+bool configure_pipeline_dynamic_state(VkDevice device, PFN_vkGetDeviceProcAddr get, uint32_t api, bool requested);
 bool depth_remap();  // NX_CLIP_Z_PATCH: clip z -w..w mapped in the vertex shaders, not by VK_EXT_depth_clip_control
 bool patch_clip_z(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);  // nvn_spirv_clip.cpp
 void clip_z_module(const ShaderInfo* s, std::vector<uint32_t>& code);             // patch_clip_z if depth_remap
@@ -149,6 +153,8 @@ VkImageView storage_view(VkCommandBuffer cb, uint64_t texture, const ImageShape&
 // images the GPU renders stay GENERAL (a bloom chain samples one level while rendering another).
 VkImageView sampled_view(VkCommandBuffer cb, uint64_t texture, const ImageShape& shape, const ViewInfo* view,
                          VkImageLayout* layout, GpuImage** image = nullptr);
+// Metadata-only exact native view description; no resource creation or retention.
+bool inspect_sampled_view(const GpuImage&,VkImageView,VkImageViewCreateInfo&);
 // The image behind a texture with its contents in place (uploaded, CPU writes applied, never-written ones cleared);
 // null for an unknown texture. Records transfers: outside render passes.
 GpuImage* ensure_contents(VkCommandBuffer cb, uint64_t texture);

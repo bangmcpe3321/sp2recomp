@@ -14,6 +14,7 @@ for case in ('case Cmd::BindProgram:', 'case Cmd::SetViewport:'):
 dedup=(root/'runtime/src/nvn/nvn_dedup.cpp').read_text()
 shaders=(root/'runtime/src/nvn/nvn_shaders.cpp').read_text()
 shader_h=(root/'runtime/src/nvn/nvn_shaders.h').read_text()
+draw_h=(root/'runtime/src/nvn/nvn_draw_state.h').read_text()
 def function(text,anchor):
     assert text.count(anchor)==1,anchor
     a=text.index(anchor);b=text.index('{',a)+1;n=1
@@ -40,9 +41,11 @@ code=r'''
 #include "upload_cache_epoch.h"
 #include "prepared_buffer_bindings.h"
 #include "buffer_range_fastpath.h"
+#include "compact_uniform_upload.h"
 using namespace nx::nvn;
 using VkCommandBuffer=uint64_t;using VkDescriptorSet=uint64_t;using VkDescriptorSetLayout=uint64_t;
-using VkDescriptorType=uint32_t;using VkPipelineBindPoint=uint32_t;
+using VkDescriptorType=uint32_t;using VkPipelineBindPoint=uint32_t;using VkPipelineLayout=uint64_t;
+constexpr uint32_t VK_PIPELINE_BIND_POINT_GRAPHICS=0;
 constexpr uint64_t VK_NULL_HANDLE=0;
 constexpr uint32_t VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET=1,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC=8;
 constexpr uint32_t VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL=1,VK_IMAGE_LAYOUT_GENERAL=2,VK_IMAGE_ASPECT_COLOR_BIT=1;
@@ -51,8 +54,13 @@ struct VkDescriptorImageInfo{uint64_t sampler=0,imageView=0;uint32_t imageLayout
 struct VkWriteDescriptorSet{uint32_t sType=0;uint64_t dstSet=0;uint32_t dstBinding=0,dstArrayElement=0,descriptorCount=0,descriptorType=0;const VkDescriptorImageInfo* pImageInfo=nullptr;const VkDescriptorBufferInfo* pBufferInfo=nullptr;};
 enum class ShaderStage{Vertex,Fragment,Geometry,TessControl,TessEval,Compute};
 enum class NvnSource{SupportBuffer,ConstantData,UniformBlock,UniformAsStorage,StorageBuffer,DriverConstants,ImageBinding,Other};
-struct ShaderInfo{ShaderStage stage=ShaderStage::Vertex;std::vector<uint8_t> constants;std::string hash="fixture";uint64_t indexed=0;};
 struct DescriptorBinding{uint32_t set=0,binding=0,count=1,type=6;struct{NvnSource source=NvnSource::UniformBlock;int index=0;} nvn;struct{bool depth=false;} image;std::string name="fixture";};
+struct ShaderInfo{ShaderStage stage=ShaderStage::Vertex;std::vector<uint8_t> constants;std::string hash="fixture";uint64_t indexed=0,written_storage=0;bool masks_known=false;struct{std::vector<DescriptorBinding> bindings;}refl;};
+struct DescriptorType{static constexpr uint32_t StorageBuffer=7;};
+uint32_t alpha_reference_bits(){return 0;}uint64_t compact_uniform_alignment(){return 0;}
+bool rt_requested=false;bool live_reflections_requested(){return rt_requested;}
+bool reflection_scene_capture_material_wanted(const ShaderInfo*){return false;}
+bool live_reflection_position_contract(const ShaderInfo* shader){return shader&&shader->hash=="98c7b4140a6058fe";} // fixture classification; semantic proof tested separately
 using TexBindings=std::vector<std::pair<const ShaderInfo*,const DescriptorBinding*>>;
 struct ProgramLayout{uint64_t layout=3,sets[4]={10,11,12,13},dynamic=0;struct{TexBindings buffers,storage_buffers,images,textures;} bindings;};
 struct Range{uint64_t address=0,size=0;};
@@ -69,6 +77,9 @@ bool draw_slow(unsigned mask){return slow&&mask;}
 bool written_ranges_present(){return pending;}
 bool written_separate(){return false;}
 void written_count_bind(){}
+void written_count_untracked(){}
+std::vector<VkDescriptorBufferInfo> graphics_storage;
+void written_track_storage(VkDescriptorBufferInfo info){graphics_storage.push_back(info);}
 bool written_overlaps(const uint8_t*,uint64_t){return pending;}
 enum class CpuReplayStage{ConstantBlockLookup,BufferPrepare,DescriptorResolve,Descriptors,DriverCommands,DescriptorUpdate,DescriptorBind};
 struct CpuReplayScope{explicit CpuReplayScope(CpuReplayStage){}};
@@ -116,7 +127,7 @@ void p_vkCmdBindDescriptorSets(VkCommandBuffer,VkPipelineBindPoint,uint64_t,uint
 uint64_t vk_device(){return 1;}
 uint64_t g_sets_skipped=0;
 void handles_reset(){}
-''' + function(shader_h,'struct SupportBuffer {')+';\nvoid support_buffer_set_viewport(SupportBuffer&,float,float,bool=false);\n'+function(shaders,'SupportBuffer support_buffer_defaults()')+'\n'+function(shaders,'void support_buffer_set_viewport(')+'\n'+function(dedup,'std::array<uint8_t, 0x1000> driver_constants(')+'\n'+s[s.index('struct SupportBlock {'):s.index('// The sets being built:')]+'\n'+s[s.index('struct SetWrite {'):s.index('\n}  // namespace\n\nstd::vector<WriteBack>&')]+ '\n'+function(s,'void build_sets(')+'\n'+function(s,'void bind_sets(')+'\n'+function(s,'void sets_begin_submit()')+r'''
+''' + function(draw_h,'struct BoundDrawSets {')+';\nBoundDrawSets g_bound_draw_sets;\n'+function(s,'void bind_descriptor_runs(')+'\n'+function(s,'bool bound_draw_sets(')+'\n'+function(s,'void rebind_draw_sets(')+'\n'+function(shader_h,'struct SupportBuffer {')+';\nvoid support_buffer_set_viewport(SupportBuffer&,float,float,bool=false);\n'+function(shaders,'SupportBuffer support_buffer_defaults()')+'\n'+function(shaders,'void support_buffer_set_viewport(')+'\n'+function(dedup,'std::array<uint8_t, 0x1000> driver_constants(')+'\n'+s[s.index('struct SupportBlock {'):s.index('// The sets being built:')]+'\n'+s[s.index('struct SetWrite {'):s.index('\n}  // namespace\n\nstd::vector<WriteBack>&')]+ '\n'+function(s,'void build_sets(')+'\n'+function(s,'bool copied_uniform_upload(')+'\n'+function(s,'bool copied_buffer_observation(')+'\n'+function(s,'bool bound_texture_observation(')+'\n'+function(s,'void bind_sets(')+'\n'+function(s,'void sets_begin_submit()')+r'''
 struct BoundValue{VkDescriptorBufferInfo buffer;VkDescriptorImageInfo image;uint32_t type=0;bool is_buffer=false;};
 std::map<uint64_t,std::map<uint32_t,BoundValue>> descriptors;
 std::array<uint64_t,4> bound_sets{};std::array<uint32_t,64> bound_offsets{};unsigned bound_count=0;
@@ -132,10 +143,25 @@ void hash(uint64_t x){for(int i=0;i<8;++i){digest=(digest^uint8_t(x))*1099511628
 void check(bool ok,std::source_location where=std::source_location::current()){++checks;if(!ok){std::fprintf(stderr,"FAIL check %llu line %u\n",(unsigned long long)checks,where.line());std::abort();}}
 void draw(const std::vector<const ShaderInfo*>& stages,ProgramLayout& layout){
     build_sets(1,stages,layout);
+    for(auto [shader,b]:layout.bindings.buffers){VkDescriptorBufferInfo copied;check(copied_buffer_observation(b->set,b->binding,copied)==!g_sets.reused_buffer_sets);}
+    {GpuImage* image=nullptr;VkDescriptorImageInfo info;check(!bound_texture_observation(0,stages.back(),2,0,image,info));}
+    if(rt_requested){
+        VkDescriptorBufferInfo copied;check(!g_sets.reused_buffer_sets);check(copied_uniform_upload(stages[0],0,176,copied));
+        check(copied.buffer!=0&&copied.offset==g_sets.dynamic_offset[1]&&copied.range>=256);
+        check(!copied_uniform_upload(stages[0],17,16,copied));check(!copied_uniform_upload(stages[0],0,UINT64_MAX,copied));
+        g_sets.reused_buffer_sets=true;check(!copied_uniform_upload(stages[0],0,16,copied));g_sets.reused_buffer_sets=false;
+    }
     // Model begin_rendering changing the sampled target layout after build_sets.
     sampled_image.layout=sampled_image.layout==1?2:1;
     bound_sets={};bound_offsets={};bound_count=0;
     bind_sets(1,0,layout);++draws;
+    if(const char* native=std::getenv("NX_RT_NATIVE_VERTEX_CAPTURE");native&&std::strcmp(native,"1")==0){
+        BoundDrawSets snapshot;check(bound_draw_sets(1,layout,snapshot));check(!bound_draw_sets(2,layout,snapshot));
+        auto expected_sets=bound_sets;auto expected_offsets=bound_offsets;auto expected_count=bound_count;
+        bound_sets={};bound_offsets={};bound_count=0;rebind_draw_sets(snapshot);
+        check(bound_sets==expected_sets&&bound_offsets==expected_offsets&&bound_count==expected_count);
+    }
+    {VkDescriptorBufferInfo copied;check(!copied_buffer_observation(0,0,copied));}
     for(auto [shader,b]:layout.bindings.buffers){
         const auto& value=descriptors.at(bound_sets[b->set]).at(b->binding);check(value.is_buffer);
         uint64_t offset=value.buffer.offset;
@@ -146,8 +172,14 @@ void draw(const std::vector<const ShaderInfo*>& stages,ProgramLayout& layout){
         check(offset+value.buffer.range<=ring.size());hash(value.type);hash(value.buffer.range);
         const uint8_t* p=ring.data()+offset;for(uint64_t i=0;i<value.buffer.range;++i)digest=(digest^p[i])*1099511628211ull;
     }
+    size_t texture_index=0;
     for(auto [shader,b]:g_textures.bindings){
         const auto& value=descriptors.at(bound_sets[2]).at(b->binding);check(!value.is_buffer);check(value.image.imageLayout==sampled_image.layout);
+        GpuImage* image=nullptr;VkDescriptorImageInfo info;check(bound_texture_observation(texture_index,shader,b->set,b->binding,image,info));
+        check(info.imageView==value.image.imageView&&info.imageLayout==value.image.imageLayout&&info.sampler==value.image.sampler);
+        check(image==&sampled_image);check(!bound_texture_observation(texture_index,nullptr,b->set,b->binding,image,info));
+        check(!bound_texture_observation(texture_index,shader,b->set+1,b->binding,image,info));
+        check(!bound_texture_observation(texture_index,shader,b->set,b->binding+1,image,info));++texture_index;
         hash(value.image.imageView);hash(value.image.imageLayout);hash(value.image.sampler);
     }
 }
@@ -166,6 +198,7 @@ int main(int argc,char** argv){
     layout.bindings.textures={{&fs,&texture}};layout.dynamic=1ull<<1;
     g_textures.bindings=layout.bindings.textures;g_textures.resolved.resize(1);
     std::vector<const ShaderInfo*> stages{&vs,&fs};g_state.uniforms[0][0]={1,256};g_state.uniforms[1][0]={2,128};
+    vs.refl.bindings.push_back(uniform);
     reset();
     if(argc>1&&std::string(argv[1]).find("--bench")==0){
         // A full builder/binder benchmark; excludes trace hashing and fake draw inspection.
@@ -180,6 +213,12 @@ int main(int argc,char** argv){
         std::printf("bench %.3f ms hits=%llu prepares=%llu\n",ms,(unsigned long long)g_prepared_buffers.hits,(unsigned long long)original_prepares);return 0;
     }
     for(unsigned i=0;i<128;++i)draw(stages,layout);
+    rt_requested=true;vs.hash="98c7b4140a6058fe";
+    for(unsigned i=0;i<2;++i){
+        draw(stages,layout);check(!g_sets.reused_buffer_sets);
+        VkDescriptorBufferInfo copied;check(!copied_uniform_upload(&vs,0,16,copied));
+    }
+    rt_requested=false;vs.hash="fixture";draw(stages,layout);draw(stages,layout);
     const auto boundary_hits=g_prepared_buffers.hits;
     for(unsigned i=0;i<64;++i){descriptor_input_barrier();draw(stages,layout);}
     const char* reuse_option=std::getenv("NX_BUFFER_BINDING_REUSE");
@@ -217,7 +256,10 @@ int main(int argc,char** argv){
     reset();fs.stage=ShaderStage::Compute;draw(stages,layout);draw(stages,layout);fs.stage=ShaderStage::Fragment;
     DescriptorBinding storage;storage.set=1;storage.binding=1;storage.nvn.source=NvnSource::StorageBuffer;
     layout.bindings.storage_buffers={{&vs,&storage}};layout.bindings.buffers.push_back({&vs,&storage});
-    draw(stages,layout);draw(stages,layout);layout.bindings.storage_buffers.clear();layout.bindings.buffers.pop_back();
+    graphics_storage.clear();draw(stages,layout);draw(stages,layout);
+    check(graphics_storage.size()==2);
+    for(auto info:graphics_storage){check(info.buffer!=0);check(info.range>=0x10000);}
+    layout.bindings.storage_buffers.clear();layout.bindings.buffers.pop_back();
     DescriptorBinding image;image.set=3;image.nvn.source=NvnSource::ImageBinding;
     layout.bindings.images={{&fs,&image}};draw(stages,layout);draw(stages,layout);layout.bindings.images.clear();
     auto saved_source=constants.nvn.source;constants.nvn.source=NvnSource::Other;

@@ -59,8 +59,9 @@ existing output directory and excludes game inputs and player data.
 The checks use a synthetic environment-capture child; they do not launch the
 game. See [player instructions](docs/PORTABLE-WINDOWS.md),
 [integration details](docs/RECOMPLAUNCHER.md) and
-[current status](../docs/STATUS.md). Upstream runtime/recompiler attribution is
-preserved in [LICENSE-Wonder-MIT](LICENSE-Wonder-MIT).
+[current status](../docs/STATUS.md). Project additions are licensed under
+[GNU GPL v3.0](../LICENSE) (`GPL-3.0-or-later`). Upstream runtime/recompiler
+attribution is preserved in [LICENSE-Wonder-MIT](LICENSE-Wonder-MIT).
 
 ## Shader batching checks
 

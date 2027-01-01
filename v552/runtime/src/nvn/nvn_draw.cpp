@@ -15,17 +15,68 @@
 #include <atomic>
 #include <cstring>
 #include <set>
+#include <stdexcept>
 
 #include "nvn_draw_state.h"
+#include "nvn_pipeline_dynamic.h"
+#include "nvn_fast6_eds3.h"  // [FAST6-EDS3]
+#include "nvn_parallel_replay.h"
 #include "nvn_stats.h"
 #include "platform.h"
 #include "temporal_input_inventory.h"
+#include "reflection_scene_capture.h"
+#include "live_reflections.h"
+
+namespace nx::nvn::replay {
+void desc_bind_cache_invalidate();
+void bind_sets_capture(VkCommandBuffer cb, const ProgramLayout& layout,
+                       VkDescriptorSet out_sets[4], uint32_t& out_dyn_count, uint32_t out_dyn_offsets[64]);
+const TexBindings& current_tex_bindings();
+uint64_t dedup_generation();
+bool g_dynamic_state_dirty = true;
+}  // namespace nx::nvn::replay
 
 namespace nx::nvn {
+bool graphics_dynamic_state_capture(const PipelineKey& key, uint32_t out_values[16]);
+void uub_noop_log();
+void invalidate_resolved_textures();
+bool fg_needs_scene_observe();
+bool fg_needs_tonemap_probe();
+void fg_draw_note_blend_on_target(VkImage target_img);
+void fg_draw_observe_3d(VkImage hdr_img, int32_t hdr_fmt, uint32_t hdr_w, uint32_t hdr_h,
+                        GpuImage* depth_gpu,
+                        uint32_t vp_x, uint32_t vp_y, uint32_t vp_w, uint32_t vp_h,
+                        const float* vp_c3, size_t vp_c3_floats);
+bool fg_draw_is_tonemap_candidate(VkImage target_img, int32_t target_fmt,
+                                  uint32_t target_w, uint32_t target_h,
+                                  uint32_t vp_w, uint32_t vp_h,
+                                  const VkImage* sampled_vks, size_t sampled_count);
+bool fg_draw_before_tonemap(VkCommandBuffer cb, GpuImage* target_gpu, int32_t target_fmt,
+                            uint32_t target_w, uint32_t target_h,
+                            uint32_t vp_x, uint32_t vp_y, uint32_t vp_w, uint32_t vp_h,
+                            const VkImage* sampled_vks, size_t sampled_count);
+void fg_draw_after_tonemap(VkCommandBuffer cb, GpuImage* target_gpu,
+                           uint32_t vp_x, uint32_t vp_y, uint32_t vp_w, uint32_t vp_h);
+bool fg_draw_is_hudless_copy_candidate(VkImage target_img,
+                                       uint32_t target_w, uint32_t target_h,
+                                       uint32_t vp_w, uint32_t vp_h,
+                                       const VkImage* sampled_vks, size_t sampled_count);
+void fg_draw_maybe_copy_hudless(VkCommandBuffer cb, GpuImage* target_gpu,
+                                uint32_t vp_x, uint32_t vp_y, uint32_t vp_w, uint32_t vp_h,
+                                const VkImage* sampled_vks, size_t sampled_count);
+
+static inline bool fg_draw_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("NX_FRAME_GEN");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
 
 using namespace nx::vk;
 void counter_occlusion_prepare(VkCommandBuffer cb);
 void counter_occlusion_begin_pass(VkCommandBuffer cb);
+void counter_occlusion_ensure_active(VkCommandBuffer cb);
 void counter_occlusion_end_pass(VkCommandBuffer cb);
 bool counter_occlusion_pass_active(VkCommandBuffer cb);
 
@@ -60,11 +111,36 @@ void audit_temporal_inputs(const Targets& targets,const ShaderInfo* vs,const Sha
     for(uint32_t k=0;k<g_textures.resolved.size();++k){const auto& r=g_textures.resolved[k];observe(r.texture,2,k,r.view.base_level,r.view.min_layer,r.view.format);}
 }
 
+namespace {
+std::atomic<uint64_t> g_guest_bytes_serial{1};
+struct GuestBytesCache {
+    uint64_t gpu_start = 0, gpu_end = 0, host_base = 0, serial = 0;
+};
+thread_local GuestBytesCache t_guest_last{};
+thread_local GuestBytesCache t_guest_cache[16]{};
+thread_local uint32_t t_guest_next = 0;
+}  // namespace
+
 const uint8_t* guest_bytes(uint64_t gpu) {
     CpuReplayScope detail_scope(CpuReplayStage::GpuAddressLookup);
+    if (!gpu) return nullptr;
+    const uint64_t serial = g_guest_bytes_serial.load(std::memory_order_relaxed);
+    if (t_guest_last.serial == serial && gpu >= t_guest_last.gpu_start && gpu < t_guest_last.gpu_end)
+        return reinterpret_cast<const uint8_t*>(t_guest_last.host_base + (gpu - t_guest_last.gpu_start));
+    for (const auto& e : t_guest_cache) {
+        if (e.serial == serial && gpu >= e.gpu_start && gpu < e.gpu_end) {
+            t_guest_last = e;
+            return reinterpret_cast<const uint8_t*>(e.host_base + (gpu - e.gpu_start));
+        }
+    }
     uint64_t off = 0;
     MemoryPool* p = pool_at_gpu(gpu, &off);
     uint64_t host = p ? pool_host(*p, off) : 0;
+    if (p && p->memory && host && p->gpu <= UINT64_MAX - p->size) {
+        const GuestBytesCache entry{p->gpu, p->gpu + p->size, p->memory, serial};
+        t_guest_last = entry;
+        t_guest_cache[t_guest_next++ & 15] = entry;
+    }
     return host ? reinterpret_cast<const uint8_t*>(host) : nullptr;
 }
 
@@ -74,8 +150,6 @@ using namespace replay;
 
 // NX_TRACE_DRAWS: while a call list is being replayed, the lines its draws trace into log() are kept so they can be
 // written in one block for the frame (draw_trace_capture_end / draw_trace_summary in nvn_draw_trace.cpp).
-
-namespace nx::nvn {
 
 void log(const char* fmt, ...) {
     char buf[2048];
@@ -87,12 +161,30 @@ void log(const char* fmt, ...) {
     if (replay::g_trace_capture) replay::g_trace_lines.emplace_back(buf);
 }
 
-}  // namespace nx::nvn
-
 namespace {
 
 bool g_rendering = false;
 bool g_render_pass = false;
+bool g_batch_pass_pending = false;
+VkExtent2D g_batch_extent{};
+uint32_t g_batch_color_count = 0;
+VkRenderingAttachmentInfo g_batch_colors[8]{};
+VkFormat g_batch_color_formats[8]{};
+VkRenderingAttachmentInfo g_batch_depth{};
+VkRenderingAttachmentInfo g_batch_stencil{};
+VkFormat g_batch_depth_format = VK_FORMAT_UNDEFINED;
+bool g_batch_has_depth = false;
+bool g_batch_has_stencil = false;
+bool g_batch_has_clear_or_fresh = false;
+std::vector<RecordedDraw> g_batch_draws;
+
+inline bool batch_pass_eligible() {
+    return parallel_replay_workers() >= 2 && !render_pass_objects() &&
+           !draw_slow(kSlowState) && !draw_slow(kSlowEmptySets) &&
+           !zero_draws_on() && !gpu_profile_on() && !fg_needs_tonemap_probe();
+}
+
+void flush_batched_pass(VkCommandBuffer cb);
 bool g_vertex_pending = false;  // a narrow pass-end barrier since the last one that covers vertex stages (G4)
 uint64_t g_pass_serial = 0, g_vertex_visible_at = 0;  // pass ends so far; the serial a full barrier covered
 uint64_t g_vertex_barriers = 0;
@@ -121,6 +213,7 @@ Targets g_pass;           // what the open pass renders to
 GpuImage* g_pass_images[9];  // their images (8: depth), resolved once per pass for gather_textures
 uint32_t g_pass_written = 0;  // targets the open pass's draws wrote: bit c colour c, bit 8 depth
 uint64_t g_pass_ends[8];  // passes ended, by draw_end_rendering reason
+uint64_t g_pass_wrote_hits = 0, g_pass_wrote_disjoint_skips = 0;
 // NX_SNAP_PASSES: the open pass' colour/depth images and the draw counter when it began, so draw_end_submit (the
 // end of the frame) can report where the frame's drawing went.
 GpuImage* g_pass_col = nullptr;
@@ -148,7 +241,103 @@ struct Bound {
     VkRect2D scissor{};
     float blend[4] = {};
     uint32_t raster[10] = {};  // raster_dynamic's inputs: stencil reference and masks per face, the depth bias
+    PipelineDynamicState pipeline_dynamic;
+    Fast6Eds3Bound eds3;  // [FAST6-EDS3]
 } g_bound;
+
+void flush_batched_pass(VkCommandBuffer cb) {
+    if (!g_batch_pass_pending) return;
+    g_batch_pass_pending = false;
+    const size_t n = g_batch_draws.size();
+    const bool need_empty_clear = (n == 0 && g_batch_has_clear_or_fresh);
+    if (n == 0 && !need_empty_clear) {
+        g_batch_draws.clear();
+        return;
+    }
+    VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    ri.renderArea = {{0, 0}, g_batch_extent};
+    ri.layerCount = 1;
+    ri.colorAttachmentCount = g_batch_color_count;
+    ri.pColorAttachments = g_batch_colors;
+    if (g_batch_has_depth) ri.pDepthAttachment = &g_batch_depth;
+    if (g_batch_has_stencil) ri.pStencilAttachment = &g_batch_stencil;
+
+    g_parallel_replay_stats.passes.fetch_add(1, std::memory_order_relaxed);
+    g_parallel_replay_stats.draws_batched.fetch_add(n, std::memory_order_relaxed);
+
+    auto& dcmds = parallel_dynamic_cmds();
+    dcmds.ensure_loaded();
+
+    const int workers = parallel_replay_workers();
+    PFN_vkCmdExecuteCommands exec_fn = vk_cmd_execute_commands();
+    const bool use_parallel = (n >= 16 && workers >= 2 && exec_fn != nullptr && !counter_occlusion_pass_active(cb));
+
+    if (!use_parallel) {
+        ri.flags = 0;
+        p_vkCmdBeginRendering(cb, &ri);
+        counter_occlusion_begin_pass(cb);
+        if (n) record_draw_slice(cb, g_batch_draws.data(), 0, n, dcmds);
+        counter_occlusion_end_pass(cb);
+        p_vkCmdEndRendering(cb);
+    } else {
+        const uint32_t k = std::min<uint32_t>(uint32_t(workers), uint32_t(std::max<size_t>(2, n / 8)));
+        const uint32_t slot = frame_slot_index();
+        VkCommandBuffer sec_cbs[ParallelReplayPool::kMaxWorkers]{};
+        bool alloc_ok = true;
+        for (uint32_t w = 0; w < k; ++w) {
+            sec_cbs[w] = parallel_replay_acquire_secondary(slot, w);
+            if (!sec_cbs[w]) {
+                alloc_ok = false;
+                break;
+            }
+        }
+        if (!alloc_ok) {
+            ri.flags = 0;
+            p_vkCmdBeginRendering(cb, &ri);
+            counter_occlusion_begin_pass(cb);
+            record_draw_slice(cb, g_batch_draws.data(), 0, n, dcmds);
+            counter_occlusion_end_pass(cb);
+            p_vkCmdEndRendering(cb);
+        } else {
+            g_parallel_replay_stats.parallel_passes.fetch_add(1, std::memory_order_relaxed);
+            VkCommandBufferInheritanceRenderingInfo inherit_ri{
+                VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO};
+            inherit_ri.flags = 0;
+            inherit_ri.viewMask = 0;
+            inherit_ri.colorAttachmentCount = g_batch_color_count;
+            inherit_ri.pColorAttachmentFormats = g_batch_color_formats;
+            inherit_ri.depthAttachmentFormat = g_batch_has_depth ? g_batch_depth_format : VK_FORMAT_UNDEFINED;
+            inherit_ri.stencilAttachmentFormat = g_batch_has_stencil ? g_batch_depth_format : VK_FORMAT_UNDEFINED;
+            inherit_ri.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+            VkCommandBufferInheritanceInfo inherit{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
+            inherit.pNext = &inherit_ri;
+
+            VkCommandBufferBeginInfo sbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            sbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT |
+                        VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
+            sbi.pInheritanceInfo = &inherit;
+
+            const RecordedDraw* draws_ptr = g_batch_draws.data();
+            parallel_replay_dispatch(k, [&](uint32_t w) {
+                const size_t begin = (n * size_t(w)) / size_t(k);
+                const size_t end = (n * size_t(w + 1)) / size_t(k);
+                VkCommandBuffer scb = sec_cbs[w];
+                p_vkBeginCommandBuffer(scb, &sbi);
+                record_draw_slice(scb, draws_ptr, begin, end, dcmds);
+                p_vkEndCommandBuffer(scb);
+            });
+
+            ri.flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+            p_vkCmdBeginRendering(cb, &ri);
+            exec_fn(cb, k, sec_cbs);
+            p_vkCmdEndRendering(cb);
+        }
+    }
+    g_batch_draws.clear();
+    g_bound = Bound{};
+    desc_bind_cache_invalidate();
+}
 uint64_t g_state_set = 0, g_state_kept = 0;  // state commands recorded and left out, for the log
 
 template <typename T>
@@ -181,9 +370,44 @@ void align_unit_point_viewport(VkViewport& vp) {
     vp.y += std::floor(y) + 0.5f - y;
 }
 
+void legalize_zero_width_viewport(VkViewport& vp, VkRect2D& sc, VkPrimitiveTopology topology,
+                                  uint32_t polygon_mode) {
+    if (vp.width != 0.0f) return;
+    const bool filled_triangles = polygon_mode >= 2 &&
+        (topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST ||
+         topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
+         topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN);
+    // Filled zero-area triangles generate no fragments. Keep the draw (and its
+    // vertex/storage/query work), but express its empty coverage legally in Vulkan.
+    // Points and lines can still cover pixels: never silently suppress those.
+    // With empty coverage, use a fully valid placeholder viewport and scissor.
+    if (!filled_triangles && sc.extent.width && sc.extent.height)
+        throw std::runtime_error("nvn: zero-width point/line viewport needs exact rasterization support");
+    vp = {0, 0, 1, 1, 0, 1};
+    sc = {{0, 0}, {0, 0}};
+}
+
+namespace {
+Upload g_cached_zero_stream{};
+uint64_t g_cached_zero_stream_gen = 0;
+Upload cached_zero_stream() {
+    if (draw_slow(kSlowUploads)) return zero_stream();
+    const uint64_t gen = dedup_generation();
+    if (g_cached_zero_stream_gen == gen && g_cached_zero_stream.buffer) return g_cached_zero_stream;
+    g_cached_zero_stream = zero_stream();
+    g_cached_zero_stream_gen = dedup_generation();
+    return g_cached_zero_stream;
+}
+}  // namespace
+
 // Viewport, scissor, blend constants and the rasterizer's dynamic state (every pipeline declares them dynamic).
 void set_dynamic(VkCommandBuffer cb, const VkViewport& vp, const VkRect2D& sc) {
     Bound& b = g_bound;
+    const bool all = !b.has_dynamic;
+    if (!all && !g_dynamic_state_dirty && same_bytes(b.viewport, vp) && same_bytes(b.scissor, sc)) {
+        g_state_kept += 4;
+        return;
+    }
     const State& s = g_state;
     uint32_t raster[10] = {s.stencil_ref[0],        s.stencil_ref[1],        s.stencil_compare_mask[0],
                           s.stencil_compare_mask[1], s.stencil_write_mask[0], s.stencil_write_mask[1]};
@@ -191,8 +415,8 @@ void set_dynamic(VkCommandBuffer cb, const VkViewport& vp, const VkRect2D& sc) {
     std::memcpy(raster + 8, &s.bias_clamp, 4);
     bool slack = s.depth.depth_test && equal_slack_pass(s.depth);
     raster[9] = slack;
-    bool all = !b.has_dynamic;
     b.has_dynamic = true;
+    g_dynamic_state_dirty = false;
     auto differs = [&](bool d) { return (all || d) ? (g_state_set++, true) : (g_state_kept++, false); };
     if (differs(!same_bytes(b.viewport, vp))) p_vkCmdSetViewport(cb, 0, 1, &vp), b.viewport = vp;
     if (differs(!same_bytes(b.scissor, sc))) p_vkCmdSetScissor(cb, 0, 1, &sc), b.scissor = sc;
@@ -467,13 +691,30 @@ void begin_rendering(VkCommandBuffer cb, const Targets& t) {
     }
     counter_occlusion_prepare(cb); // query reset is outside either kind of render pass
     g_render_pass = render_pass_objects();
-    if (g_render_pass)
+    if (g_render_pass) {
         begin_render_pass(cb, t.color_count, formats, colors, dimg ? dimg->format : VK_FORMAT_UNDEFINED, depth, stencil,
                           extent);
-    else
+        g_rendering = true;
+        counter_occlusion_begin_pass(cb);
+    } else if (batch_pass_eligible()) {
+        g_batch_pass_pending = true;
+        g_batch_extent = extent;
+        g_batch_color_count = t.color_count;
+        std::memcpy(g_batch_colors, colors, sizeof(colors));
+        std::memcpy(g_batch_color_formats, formats, sizeof(formats));
+        g_batch_depth = depth;
+        g_batch_stencil = stencil;
+        g_batch_depth_format = dimg ? dimg->format : VK_FORMAT_UNDEFINED;
+        g_batch_has_depth = dimg && (dimg->aspect & VK_IMAGE_ASPECT_DEPTH_BIT);
+        g_batch_has_stencil = dimg && (dimg->aspect & VK_IMAGE_ASPECT_STENCIL_BIT);
+        g_batch_has_clear_or_fresh = (cleared | fresh) != 0;
+        g_batch_draws.clear();
+        g_rendering = true;
+    } else {
         p_vkCmdBeginRendering(cb, &ri);
-    g_rendering = true;
-    counter_occlusion_begin_pass(cb);
+        g_rendering = true;
+        counter_occlusion_begin_pass(cb);
+    }
     g_pass_written = cleared | fresh;  // as a clear inside the pass: sampling it needs it stored first
     trace_pass("begin: cleared, fresh", t, cleared, fresh);
     trace_depth_desc(t);
@@ -554,8 +795,9 @@ void dispatch(VkCommandBuffer cb, const Cmd& c) {
 void vertex_read_barrier(VkCommandBuffer cb, const ShaderInfo* vs) {
     if (!g_vertex_pending || !vs) return;
     bool reads = false;
-    for (size_t k = 0; k < g_textures.bindings.size() && !reads; k++)
-        if (g_textures.bindings[k].first == vs && k < g_textures.resolved.size() && g_textures.resolved[k].texture)
+    const TexBindings& tex_bindings = current_tex_bindings();
+    for (size_t k = 0; k < tex_bindings.size() && !reads; k++)
+        if (tex_bindings[k].first == vs && k < g_textures.resolved.size() && g_textures.resolved[k].texture)
             if (GpuImage* img = image_of(g_textures.resolved[k].texture))
                 reads = img->rendered && img->rendered_at > g_vertex_visible_at;
     if (!reads) return;
@@ -607,6 +849,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
     }
     std::vector<const ShaderInfo*> swapped;  // NX_SWAP_FS / NX_SKIP_FS (nvn_draw_trace.cpp)
     if (!debug_shader_overrides(shaders, fs, swapped)) return false;
+    reflection_scene_capture_before(cb,g_state,t,vs,fs);
     const ProgramLayout& layout = program_layout(*shaders);
 
     // NX_SNAP_FS_BEFORE=<hash>[@<first draw>]: snapshot colour target 0 before draws with that fragment shader
@@ -656,11 +899,51 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
     if (gathered & kSampledPending) clears_flush(cb);  // cleared (and stored) before it is sampled
     static const bool bytes = std::getenv("NX_TARGETS_MEMCMP") != nullptr;  // bisecting
     bool targets_changed = !g_rendering || (bytes ? std::memcmp(&g_pass, &tt, sizeof tt) != 0 : !targets_same(g_pass, tt));
-    if (g_rendering && (need_break || targets_changed)) {
+    if (g_rendering && (need_break || targets_changed || (g_batch_pass_pending && g_batch_draws.size() >= 256))) {
         (targets_changed ? g_stats.breaks_targets : g_stats.breaks_textures)++;
         draw_end_rendering(cb, 1);
     }
 
+    // Current sampled images are now gathered and pending clears ended. RT may
+    // edit their HDR source here; build_sets/bind_sets then restore this draw's
+    // descriptors, image layouts and graphics state after the foreign pass.
+    live_reflections_before(cb,g_state,tt,vs,fs);
+    bool fg_tonemap_pending = false;
+    GpuImage* fg_tm_col = nullptr;
+    uint32_t fg_vp_x = 0, fg_vp_y = 0, fg_vp_w = 0, fg_vp_h = 0;
+    VkImage fg_sampled[128]{};
+    size_t fg_sampled_count = 0;
+    if (fg_needs_tonemap_probe() && tt.color_count == 1 && tt.colors[0]) {
+        if (g_state.color.blend_enable[0]) {
+            if (const GpuImage* bc = inspect_cached_image(tt.colors[0]))
+                fg_draw_note_blend_on_target(bc->image);
+        } else if (!g_state.depth.depth_test && !g_state.depth.depth_write && !g_state.depth.stencil_test) {
+            fg_tm_col = image_of(tt.colors[0]);
+            if (fg_tm_col && (int32_t(fg_tm_col->format) == 37 || int32_t(fg_tm_col->format) == 43 ||
+                              int32_t(fg_tm_col->format) == 64)) {
+                fg_vp_x = g_state.has_viewport ? uint32_t(std::max(0, g_state.viewport[0])) : 0u;
+                fg_vp_y = g_state.has_viewport ? uint32_t(std::max(0, g_state.viewport[1])) : 0u;
+                fg_vp_w = g_state.has_viewport ? uint32_t(std::max(0, g_state.viewport[2])) : fg_tm_col->width;
+                fg_vp_h = g_state.has_viewport ? uint32_t(std::max(0, g_state.viewport[3])) : fg_tm_col->height;
+                for (const ResolvedTexture& r : g_textures.resolved) {
+                    if (!r.texture || fg_sampled_count >= 128) continue;
+                    if (const GpuImage* si = inspect_cached_image(r.texture)) {
+                        if (si->image) fg_sampled[fg_sampled_count++] = si->image;
+                    }
+                }
+                if (fg_draw_is_tonemap_candidate(fg_tm_col->image, int32_t(fg_tm_col->format),
+                                                 fg_tm_col->width, fg_tm_col->height,
+                                                 fg_vp_w, fg_vp_h, fg_sampled, fg_sampled_count)) {
+                    if (g_rendering) draw_end_rendering(cb, 1);
+                    fg_tonemap_pending = fg_draw_before_tonemap(
+                        cb, fg_tm_col, int32_t(fg_tm_col->format),
+                        fg_tm_col->width, fg_tm_col->height,
+                        fg_vp_x, fg_vp_y, fg_vp_w, fg_vp_h,
+                        fg_sampled, fg_sampled_count);
+                }
+            }
+        }
+    }
     build_sets(cb, *shaders, layout);
     // NX_ATLAS_PROBE: record this draw's colour targets and sampled handles by GUEST handle, so the surfaces that are
     // sampled but never drawn into can be named (nvn_atlas_probe.cpp). g_textures.resolved is what gather_textures
@@ -705,6 +988,8 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
             gpu_profile_mark(cb, label);
         }
         begin_rendering(cb, tt);
+    } else if (!g_batch_pass_pending) {
+        counter_occlusion_ensure_active(cb);
     }
 
     // Pipeline.
@@ -857,19 +1142,199 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
     }
 
     CpuReplayScope cpu_driver_scope(CpuReplayStage::DriverCommands);
-    if (g_bound.cb != cb || draw_slow(kSlowState)) g_bound = Bound{}, g_bound.cb = cb;
+    if (g_batch_pass_pending && !fg_tonemap_pending && !fg_needs_tonemap_probe()) {
+        RecordedDraw rd{};
+        rd.pipeline = pipeline;
+        rd.layout = layout.layout;
+        rd.has_pipeline_dynamic = graphics_dynamic_state_capture(key, rd.pipeline_dynamic);
+        graphics_eds3_capture(key, rd.eds3);  // [FAST6-EDS3]
+        live_reflections_observe(g_state,t,mode,indexed,c,vs,fs,in,g_pass_dep);
+        if (fg_needs_scene_observe() && t.color_count == 1 && t.colors[0] && g_pass_dep &&
+            g_state.depth.depth_test && g_state.depth.depth_write &&
+            g_state.depth_near == 0.0f && g_state.depth_far == 1.0f) {
+            if (GpuImage* col = image_of(t.colors[0])) {
+                const int32_t cfmt = int32_t(col->format);
+                const int32_t dfmt = int32_t(g_pass_dep->format);
+                if ((cfmt == 97 || cfmt == 109 || cfmt == 122) &&
+                    (dfmt == int32_t(VK_FORMAT_D32_SFLOAT) || dfmt == int32_t(VK_FORMAT_D32_SFLOAT_S8_UINT)) &&
+                    col->width >= 640 && col->height >= 360 &&
+                    col->width == g_pass_dep->width && col->height == g_pass_dep->height) {
+                    const uint32_t vx = g_state.has_viewport ? uint32_t(std::max(0, g_state.viewport[0])) : 0u;
+                    const uint32_t vy = g_state.has_viewport ? uint32_t(std::max(0, g_state.viewport[1])) : 0u;
+                    const uint32_t vw = g_state.has_viewport ? uint32_t(std::max(0, g_state.viewport[2])) : col->width;
+                    const uint32_t vh = g_state.has_viewport ? uint32_t(std::max(0, g_state.viewport[3])) : col->height;
+                    const Range& c3 = g_state.uniforms[0][0];
+                    const uint8_t* c3_bytes = (c3.address != 0 && c3.size >= 176) ? guest_bytes(c3.address) : nullptr;
+                    fg_draw_observe_3d(col->image, cfmt, col->width, col->height,
+                                       g_pass_dep,
+                                       vx, vy, vw, vh,
+                                       reinterpret_cast<const float*>(c3_bytes), c3_bytes ? (c3.size / 4) : 0);
+                }
+            }
+        }
+        reflection_scene_capture_material_uniforms(vs,fs);
+        bind_sets_capture(cb, layout, rd.sets, rd.dyn_count, rd.dyn_offsets);
+        rd.set_count = 4;
+
+        for (uint32_t s = 0; s < 15; s++) {
+            if (in.used >> s & 1) {
+                rd.vb_mask |= (1u << s);
+                rd.vbs[s] = in.vertex[s].buffer;
+                rd.vb_offs[s] = in.vertex[s].offset;
+            }
+        }
+        const Upload original_zero_stream = cached_zero_stream();
+        rd.vb_mask |= (1u << 15);
+        rd.vbs[15] = original_zero_stream.buffer;
+        rd.vb_offs[15] = original_zero_stream.offset;
+
+        VkViewport vp{0, 0, float(g_pass_extent.width), float(g_pass_extent.height), 0, 1};
+        if (g_state.has_viewport)
+            vp = {float(g_state.viewport[0]), float(g_state.viewport[1]), float(g_state.viewport[2]),
+                  float(g_state.viewport[3]), g_state.depth_near, g_state.depth_far};
+        vp.y += vp.height, vp.height = -vp.height;
+        if (mode == VK_PRIMITIVE_TOPOLOGY_POINT_LIST && constant_unit_point(vs)) align_unit_point_viewport(vp);
+        VkRect2D sc{{0, 0}, g_pass_extent};
+        if (g_state.has_scissor)
+            sc = {{std::max(0, g_state.scissor[0]), std::max(0, g_state.scissor[1])},
+                  {uint32_t(std::max(0, g_state.scissor[2])), uint32_t(std::max(0, g_state.scissor[3]))}};
+        legalize_zero_width_viewport(vp, sc, vk_topology(mode), g_state.polygon.mode);
+        rd.vp = vp;
+        rd.sc = sc;
+        std::memcpy(rd.blend_const, g_state.blend_color, sizeof(rd.blend_const));
+
+        const State& st = g_state;
+        static const bool old_st = std::getenv("NX_OLD_STENCIL") != nullptr;
+        static const char* scale_env = std::getenv("NX_DEPTH_BIAS_UNITS");
+        static const float units_scale = scale_env ? float(std::atof(scale_env)) : 1.0f;
+        static const char* slack_env = std::getenv("NX_EQUAL_SLACK");
+        static const float slack_units = slack_env ? float(std::atof(slack_env)) : 0.0f;
+        rd.raster[0] = old_st ? 0u : st.stencil_ref[0];
+        rd.raster[1] = old_st ? 0u : st.stencil_ref[1];
+        rd.raster[2] = old_st ? 0xFFu : st.stencil_compare_mask[0];
+        rd.raster[3] = old_st ? 0xFFu : st.stencil_compare_mask[1];
+        rd.raster[4] = old_st ? 0xFFu : st.stencil_write_mask[0];
+        rd.raster[5] = old_st ? 0xFFu : st.stencil_write_mask[1];
+        std::memcpy(rd.raster + 6, &st.bias_factor, 4);
+        std::memcpy(rd.raster + 7, &st.bias_units, 4);
+        std::memcpy(rd.raster + 8, &st.bias_clamp, 4);
+        const bool slack = st.depth.depth_test && equal_slack_pass(st.depth);
+        rd.raster[9] = slack ? 1u : 0u;
+        float bclamp = vk_features().depthBiasClamp ? st.bias_clamp : 0.0f;
+        float bunits = st.bias_units * units_scale;
+        float bfactor = st.bias_factor;
+        if (slack) bunits -= slack_units, bfactor -= slack_units / 4.0f, bclamp = 0.0f;
+        rd.bias_units = bunits;
+        rd.bias_clamp = bclamp;
+        rd.bias_factor = bfactor;
+
+        static const uint32_t instance_chunk = [] {
+            const char* e = std::getenv("NX_INSTANCE_CHUNK");
+            return e ? uint32_t(std::strtoul(e, nullptr, 10)) : 4096u;
+        }();
+        uint32_t instances = uint32_t(std::max(1, c.i[3]));
+        uint32_t chunk = instance_chunk_size(*vs, instances, instance_chunk);
+        rd.instance_count = instances;
+        rd.instance_chunk = chunk;
+        if (indexed) {
+            rd.draw_kind = 1;
+            rd.indexed = true;
+            rd.ib = in.index.buffer;
+            rd.ib_off = in.index.offset;
+            rd.ib_type = in.index_type;
+            rd.count = uint32_t(c.i[0]);
+            rd.first = 0;
+            rd.vertex_offset = c.i[1];
+            rd.first_instance = uint32_t(c.i[2]);
+        } else {
+            rd.draw_kind = 0;
+            rd.indexed = false;
+            rd.count = uint32_t(c.i[1]);
+            rd.first = uint32_t(c.i[0]);
+            rd.first_instance = uint32_t(c.i[2]);
+        }
+        g_batch_draws.push_back(rd);
+        g_stats.done++;
+        g_pass_written |= ((1u << t.color_count) - 1) | (g_state.depth.depth_write || g_state.depth.stencil_test ? 1u << 8 : 0);
+        if (fg_draw_enabled() && fg_tm_col && fg_sampled_count > 0 &&
+            fg_draw_is_hudless_copy_candidate(fg_tm_col->image, fg_tm_col->width, fg_tm_col->height,
+                                              fg_vp_w, fg_vp_h, fg_sampled, fg_sampled_count)) {
+            if (pass_open_any()) draw_end_rendering(cb, 7);
+            fg_draw_maybe_copy_hudless(cb, fg_tm_col, fg_vp_x, fg_vp_y, fg_vp_w, fg_vp_h,
+                                       fg_sampled, fg_sampled_count);
+        }
+        audit_temporal_inputs(t, vs, fs);
+        trace_draw(t, mode, indexed, c, vs, fs, current_tex_bindings(), g_textures.handles);
+        return true;
+    }
+    if (g_bound.cb != cb || draw_slow(kSlowState)) g_bound = Bound{}, g_bound.cb = cb, desc_bind_cache_invalidate();
     if (g_bound.pipeline != pipeline) {
         p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
         g_bound.pipeline = pipeline, g_state_set++;
     } else {
         g_state_kept++;
     }
+    graphics_dynamic_state(cb,key,g_bound.pipeline_dynamic);
+    graphics_eds3_state(cb, key, g_bound.eds3);  // [FAST6-EDS3]
+    live_reflections_observe(g_state,t,mode,indexed,c,vs,fs,in,g_pass_dep);
+    if (fg_needs_scene_observe() && t.color_count == 1 && t.colors[0] && g_pass_dep &&
+        g_state.depth.depth_test && g_state.depth.depth_write &&
+        g_state.depth_near == 0.0f && g_state.depth_far == 1.0f) {
+        if (GpuImage* col = image_of(t.colors[0])) {
+            const int32_t cfmt = int32_t(col->format);
+            const int32_t dfmt = int32_t(g_pass_dep->format);
+            if ((cfmt == 97 || cfmt == 109 || cfmt == 122) &&
+                (dfmt == int32_t(VK_FORMAT_D32_SFLOAT) || dfmt == int32_t(VK_FORMAT_D32_SFLOAT_S8_UINT)) &&
+                col->width >= 640 && col->height >= 360 &&
+                col->width == g_pass_dep->width && col->height == g_pass_dep->height) {
+                const uint32_t vx = g_state.has_viewport ? uint32_t(std::max(0, g_state.viewport[0])) : 0u;
+                const uint32_t vy = g_state.has_viewport ? uint32_t(std::max(0, g_state.viewport[1])) : 0u;
+                const uint32_t vw = g_state.has_viewport ? uint32_t(std::max(0, g_state.viewport[2])) : col->width;
+                const uint32_t vh = g_state.has_viewport ? uint32_t(std::max(0, g_state.viewport[3])) : col->height;
+                const Range& c3 = g_state.uniforms[0][0];
+                const uint8_t* c3_bytes = (c3.address != 0 && c3.size >= 176) ? guest_bytes(c3.address) : nullptr;
+                fg_draw_observe_3d(col->image, cfmt, col->width, col->height,
+                                   g_pass_dep,
+                                   vx, vy, vw, vh,
+                                   reinterpret_cast<const float*>(c3_bytes), c3_bytes ? (c3.size / 4) : 0);
+            }
+        }
+    }
+    reflection_scene_capture_material_uniforms(vs,fs);
     bind_sets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout);
 
     // The vertex buffers resolved above, plus the zero stream (binding 15).
-    for (uint32_t s = 0; s < 15; s++)
-        if (in.used >> s & 1) bind_vertex(cb, s, in.vertex[s]);
-    bind_vertex(cb, 15, zero_stream());
+    // Coalesce contiguous dirty bindings into a single vkCmdBindVertexBuffers call.
+    const Upload original_zero_stream = cached_zero_stream();
+    VkBuffer vb_run_bufs[16];
+    VkDeviceSize vb_run_offs[16];
+    uint32_t vb_run_first = 0, vb_run_len = 0;
+    auto flush_vb_run = [&]() {
+        if (!vb_run_len) return;
+        p_vkCmdBindVertexBuffers(cb, vb_run_first, vb_run_len, vb_run_bufs, vb_run_offs);
+        g_state_set++;
+        vb_run_len = 0;
+    };
+    for (uint32_t s = 0; s < 16; s++) {
+        if (s != 15 && !(in.used >> s & 1)) {
+            flush_vb_run();
+            continue;
+        }
+        const Upload& u = (s == 15) ? original_zero_stream : in.vertex[s];
+        Upload& now = g_bound.vertex[s];
+        if ((g_bound.vertex_set >> s & 1) && now.buffer == u.buffer && now.offset == u.offset) {
+            g_state_kept++;
+            flush_vb_run();
+            continue;
+        }
+        if (!vb_run_len) vb_run_first = s;
+        vb_run_bufs[vb_run_len] = u.buffer;
+        vb_run_offs[vb_run_len] = u.offset;
+        vb_run_len++;
+        now = u;
+        g_bound.vertex_set |= 1u << s;
+    }
+    flush_vb_run();
 
     VkViewport vp{0, 0, float(g_pass_extent.width), float(g_pass_extent.height), 0, 1};
     if (g_state.has_viewport)
@@ -889,6 +1354,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
     if (g_state.has_scissor)
         sc = {{std::max(0, g_state.scissor[0]), std::max(0, g_state.scissor[1])},
               {uint32_t(std::max(0, g_state.scissor[2])), uint32_t(std::max(0, g_state.scissor[3]))}};
+    legalize_zero_width_viewport(vp, sc, vk_topology(mode), g_state.polygon.mode);
     set_dynamic(cb, vp, sc);
 
     // Missing fragment stages can omit discard tests while stencil/depth still
@@ -960,6 +1426,17 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
     }
     g_stats.done++;
     g_pass_written |= ((1u << t.color_count) - 1) | (g_state.depth.depth_write || g_state.depth.stencil_test ? 1u << 8 : 0);
+    if (fg_tonemap_pending && fg_tm_col) {
+        if (pass_open_any()) draw_end_rendering(cb, 7);
+        fg_draw_after_tonemap(cb, fg_tm_col, fg_vp_x, fg_vp_y, fg_vp_w, fg_vp_h);
+        fg_tonemap_pending = false;
+    } else if (fg_draw_enabled() && fg_tm_col && fg_sampled_count > 0 &&
+               fg_draw_is_hudless_copy_candidate(fg_tm_col->image, fg_tm_col->width, fg_tm_col->height,
+                                                 fg_vp_w, fg_vp_h, fg_sampled, fg_sampled_count)) {
+        if (pass_open_any()) draw_end_rendering(cb, 7);
+        fg_draw_maybe_copy_hudless(cb, fg_tm_col, fg_vp_x, fg_vp_y, fg_vp_w, fg_vp_h,
+                                   fg_sampled, fg_sampled_count);
+    }
     // NX_SNAP_FS=<hash>,<hash>[@<first draw>]: also snapshot after draws with those fragment shaders (8 at most, or
     // NX_SNAP_FS_MAX).
     static const std::string snap_fs = std::getenv("NX_SNAP_FS") ? std::getenv("NX_SNAP_FS") : "";
@@ -996,7 +1473,10 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
         g_dump_request = ++g_dump_draws;
     }
     audit_temporal_inputs(t,vs,fs);
-    trace_draw(t, mode, indexed, c, vs, fs, g_textures.bindings, g_textures.handles);
+    reflection_scene_capture(g_state,t,mode,indexed,c,vs,fs);
+    reflection_scene_capture_native_vertex(cb,g_state,mode,indexed,c,vs,fs,layout,in,original_zero_stream);
+    reflection_scene_capture_material(cb,t,fs);
+    trace_draw(t, mode, indexed, c, vs, fs, current_tex_bindings(), g_textures.handles);
     return true;
 }
 
@@ -1062,8 +1542,13 @@ void draw_begin_submit() {
     // (tried: resetting g_state.mask to NVN's 0xFFFFFFFF default here. It blacked out every frame, so the carried
     // state is what this title relies on; left out.)
     g_rendering = false;
+    g_batch_pass_pending = false;
+    g_batch_draws.clear();
     g_vertex_pending = false, g_vertex_visible_at = g_pass_serial;  // each command buffer begins with a full barrier
     g_bound = Bound{};  // a new command buffer
+    g_dynamic_state_dirty = true;
+    g_cached_zero_stream_gen = 0;
+    g_guest_bytes_serial.fetch_add(1, std::memory_order_relaxed);
     submit_lists_reset();
     sets_begin_submit();
     clears_begin_submit();
@@ -1076,8 +1561,10 @@ void draw_begin_submit() {
 uint64_t recorded_draws();
 
 void draw_log_stats() {
+    parallel_replay_log();
     if (g_vertex_barriers) log("nvn passes: %llu vertex-read barriers (G4)", (unsigned long long)g_vertex_barriers);
     dedup_log();
+    uub_noop_log();
     render_pass_log();
     written_log();
     sampled_ready_log();
@@ -1094,32 +1581,37 @@ void draw_log_stats() {
             (unsigned long long)g_state_kept);
     g_state_set = g_state_kept = 0;
     clears_log();
-    log("nvn passes ended: %llu submit end, %llu draw, %llu dispatch, %llu clear of other targets, %llu clear larger than "
+    nx::log("nvn passes ended: %llu submit end, %llu draw, %llu dispatch, %llu clear of other targets, %llu clear larger than "
         "the pass, %llu copy, %llu snapshot, %llu SetRenderTargets", (unsigned long long)g_pass_ends[0],
         (unsigned long long)g_pass_ends[1], (unsigned long long)g_pass_ends[2], (unsigned long long)g_pass_ends[3],
         (unsigned long long)g_pass_ends[4], (unsigned long long)g_pass_ends[5], (unsigned long long)g_pass_ends[6],
         (unsigned long long)g_pass_ends[7]);
     Stats& t = g_stats;
-    log("nvn draws: %llu recorded, %llu replayed:", (unsigned long long)recorded_draws(), (unsigned long long)t.total);
-    log("nvn draws: %llu total, %llu done, %llu no program, %llu no vertex shader, %llu no pipeline, %llu no indices",
+    nx::log("nvn draws: %llu recorded, %llu replayed:", (unsigned long long)recorded_draws(), (unsigned long long)t.total);
+    nx::log("nvn draws: %llu total, %llu done, %llu no program, %llu no vertex shader, %llu no pipeline, %llu no indices",
         (unsigned long long)t.total, (unsigned long long)t.done, (unsigned long long)t.no_program,
         (unsigned long long)t.no_vertex, (unsigned long long)t.no_pipeline, (unsigned long long)t.no_indices);
     if (t.no_discard || t.no_render_enable)
-        log("nvn draws dropped: %llu rasterizer_discard, %llu render_enable off",
+        nx::log("nvn draws dropped: %llu rasterizer_discard, %llu render_enable off",
             (unsigned long long)t.no_discard, (unsigned long long)t.no_render_enable);
-    log("nvn passes: %llu ended by a draw's texture uploads or layout changes, %llu by new targets, %llu dispatches",
-        (unsigned long long)t.breaks_textures, (unsigned long long)t.breaks_targets, (unsigned long long)t.dispatches);
+    nx::log("nvn passes: %llu ended by a draw's texture uploads or layout changes, %llu by new targets, %llu dispatches (pass_wrote hits=%llu, disjoint_skips=%llu)",
+        (unsigned long long)t.breaks_textures, (unsigned long long)t.breaks_targets, (unsigned long long)t.dispatches,
+        (unsigned long long)g_pass_wrote_hits, (unsigned long long)g_pass_wrote_disjoint_skips);
 }
 
 void pass_end_only(VkCommandBuffer cb, int reason) {
     CpuReplayScope cpu_scope(CpuReplayStage::Passes);
     if (!g_rendering) return;
     g_pass_ends[reason & 7]++, trace_pass("end: reason", g_pass, uint32_t(reason), 0);
-    counter_occlusion_end_pass(cb);
-    if (g_render_pass)
-        p_vkCmdEndRenderPass(cb);
-    else
-        p_vkCmdEndRendering(cb);
+    if (g_batch_pass_pending) {
+        flush_batched_pass(cb);
+    } else {
+        counter_occlusion_end_pass(cb);
+        if (g_render_pass)
+            p_vkCmdEndRenderPass(cb);
+        else
+            p_vkCmdEndRendering(cb);
+    }
     g_rendering = false;
     // What the pass wrote is read by what follows (sampled, copied, loaded by the next pass), and what it sampled may
     // be rendered over next. The images stay GENERAL, so transition() records no barrier. Metal (MoltenVK) and the
@@ -1149,9 +1641,10 @@ void pass_end_only(VkCommandBuffer cb, int reason) {
             g_pass_images[k]->rendered_at = g_pass_serial;
     for (uint32_t k = 0; k < g_pass.color_count; k++)
         if ((g_pass_written & (1u << k)) && g_pass_images[k])
-            if (const auto* t = get<Texture>(g_pass.colors[k]))
+            if (const auto* t = get<Texture>(g_pass.colors[k]); t && (t->flags & 0x40) && t->stride)
                 readback_linear_texture(cb, *t, *g_pass_images[k], separate_write_backs());
     gpu_profile_mark(cb, "outside passes (clears, uploads, copies)");
+    reflection_scene_capture_pass_ended(cb);
 }
 void draw_end_rendering(VkCommandBuffer cb, int reason) {  // and the pending clears (nvn_clears.cpp)
     replay::draw_trace_capture_end();  // NX_TRACE_DRAWS: keep the lines of the draws this call list just traced
@@ -1170,13 +1663,14 @@ void trace_flush_mark() {
         (unsigned long long)g_stats.done, int(replay::g_trace_capture), replay::g_trace_lines.size());
 }
 bool pass_open() { return g_rendering; }
+bool pass_is_batched() { return g_batch_pass_pending; }
 bool pass_open_on(const Targets& t) { return g_rendering && targets_same(g_pass, t); }
 bool pass_open_any() { return g_rendering; }
 VkExtent2D pass_extent() { return g_pass_extent; }
 void pass_begin(VkCommandBuffer cb, const Targets& t) { begin_rendering(cb, t); }
 // After a clear inside the pass (nvn_clears.cpp). A masked one is a fullscreen draw with its own pipeline, viewport
 // and scissor (nvn_mask_clear.cpp): the next draw sets everything again.
-void pass_mark_written(uint32_t bits) { g_pass_written |= bits, g_bound = Bound{}; }
+void pass_mark_written(uint32_t bits) { g_pass_written |= bits, g_bound = Bound{}, desc_bind_cache_invalidate(); }
 
 bool replay::pass_wrote(const GpuImage* img) {
     if (!g_rendering || !img) return false;
@@ -1185,6 +1679,39 @@ bool replay::pass_wrote(const GpuImage* img) {
         if (g_pass.colors[c] && g_pass_images[c] == img) hit |= 1u << c;
     return (hit & g_pass_written) != 0;
 }
+
+// Subresource-aware pass_wrote: every attachment in g_pass writes a single (level, layer)
+// slice (ri.layerCount == 1), so sampling a disjoint mip level or array layer of the same
+// GpuImage does not read anything written by the open pass and need not break it.
+namespace replay {
+bool pass_wrote_view(const GpuImage* img, const ViewInfo& v) {
+    if (!g_rendering || !img) return false;
+    uint32_t matched = g_pass.depth && g_pass_images[8] == img ? 1u << 8 : 0;
+    for (uint32_t c = 0; c < g_pass.color_count; c++)
+        if (g_pass.colors[c] && g_pass_images[c] == img) matched |= 1u << c;
+    matched &= g_pass_written;
+    if (!matched) return false;
+
+    const uint32_t lvl_lo = v.base_level;
+    const uint32_t lvl_cnt = v.levels ? v.levels : (img->levels > lvl_lo ? img->levels - lvl_lo : 1u);
+    const uint32_t lvl_hi = lvl_lo + lvl_cnt;
+    const uint32_t lay_lo = v.min_layer;
+    const uint32_t lay_cnt = v.layers ? v.layers : (img->layers > lay_lo ? img->layers - lay_lo : 1u);
+    const uint32_t lay_hi = lay_lo + lay_cnt;
+
+    for (uint32_t k = 0; k < 9; k++) {
+        if (!(matched & (1u << k))) continue;
+        const uint32_t tlvl = g_pass.views.level[k];
+        const uint32_t tlay = g_pass.views.layer[k];
+        if (tlvl >= lvl_lo && tlvl < lvl_hi && tlay >= lay_lo && tlay < lay_hi) {
+            ++g_pass_wrote_hits;
+            return true;
+        }
+    }
+    ++g_pass_wrote_disjoint_skips;
+    return false;
+}
+}  // namespace replay
 
 uint64_t submit_start_ns() { return g_submit_ns; }
 

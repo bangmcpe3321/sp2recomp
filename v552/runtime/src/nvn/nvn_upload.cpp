@@ -3,6 +3,7 @@
 // Texture uploads (nvn_pipeline.h): guest pool memory into the host image, untiled, widened where the host stores a
 // format wider than NVN does, and checked against what the copies read (docs/nvn/DEBUG.md #50).
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -17,6 +18,11 @@
 #include "nvn_pipeline.h"
 #include "nvn_tiling.h"
 #include "platform.h"
+
+namespace nx::nvn {
+void tiling_parallel_for(uint32_t count, void (*fn)(uint32_t begin, uint32_t end, void* ctx), void* ctx);
+Upload readback_alloc(uint64_t size);  // nvn_frames.cpp
+}  // namespace nx::nvn
 
 namespace nx::nvn {
 
@@ -36,7 +42,7 @@ void readback_linear_texture(VkCommandBuffer cb, const Texture& t, GpuImage& img
     if (row > t.stride || (t.storage_size && span > t.storage_size) || span > (64ull << 20) ||
         t.memory > UINT64_MAX - span) return;
     const uint32_t alignment = std::lcm(4u, bytes);
-    Upload u = upload_alloc(row * img.height + alignment, 16);
+    Upload u = readback_alloc(row * img.height + alignment);
     const uint64_t shift = (alignment - u.offset % alignment) % alignment;
     u.offset += shift;
     u.ptr += shift;
@@ -54,8 +60,12 @@ void readback_linear_texture(VkCommandBuffer cb, const Texture& t, GpuImage& img
     p_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
     // Copy only texels, not pitch padding. The upload allocation remains mapped and alive until the submit retires.
     auto* guest = reinterpret_cast<uint8_t*>(t.memory);
-    for (uint32_t y = 0; y < img.height; y++)
-        writes.push_back({u.ptr + y * row, guest + uint64_t(y) * t.stride, row, {}, true});
+    if (row == t.stride) {
+        writes.push_back({u.ptr, guest, row * img.height, {}, true});
+    } else {
+        for (uint32_t y = 0; y < img.height; y++)
+            writes.push_back({u.ptr + y * row, guest + uint64_t(y) * t.stride, row, {}, true});
+    }
 }
 
 namespace {
@@ -123,10 +133,45 @@ void decode_astc(uint32_t format, std::vector<uint8_t>& linear, std::vector<Line
         at += (l.layer_size * layers + 15) & ~15ull;
     }
     std::vector<uint8_t> rgba(at);
-    for (size_t k = 0; k < levels.size(); k++)
-        if (levels[k].offset + levels[k].layer_size * layers <= linear.size())
-            invalid += astc_decode_image(linear.data() + levels[k].offset, levels[k].width, levels[k].height, layers,
+    for (size_t k = 0; k < levels.size(); k++) {
+        if (levels[k].offset + levels[k].layer_size * layers > linear.size()) continue;
+        const uint32_t w = levels[k].width, h = levels[k].height;
+        const uint32_t bx = (w + bw - 1) / bw, by = (h + bh - 1) / bh;
+        if (uint64_t(bx) * by >= 4096) {
+            const uint32_t rows = uint32_t(uint64_t(layers) * by);
+            std::atomic<uint64_t> bad{0};
+            struct AstcCtx {
+                const uint8_t* blocks;
+                uint8_t* rgba;
+                uint64_t layer_size;
+                uint32_t width, height, bx, by, bw, bh;
+                bool srgb;
+                std::atomic<uint64_t>* bad;
+            } ctx{linear.data() + levels[k].offset, rgba.data() + out[k].offset, levels[k].layer_size, w, h, bx, by, bw, bh, srgb, &bad};
+            tiling_parallel_for(rows, [](uint32_t r0, uint32_t r1, void* p) {
+                const auto& c = *static_cast<const AstcCtx*>(p);
+                uint64_t local_bad = 0;
+                uint8_t texels[12 * 12 * 4];
+                for (uint32_t row = r0; row < r1; ++row) {
+                    const uint32_t z = row / c.by, y = row % c.by;
+                    for (uint32_t x = 0; x < c.bx; ++x) {
+                        const uint8_t* src = c.blocks + uint64_t(z) * c.layer_size + (uint64_t(y) * c.bx + x) * 16;
+                        local_bad += !astc_decode_block(src, c.bw, c.bh, c.srgb, texels);
+                        const uint32_t tw = std::min(c.bw, c.width - x * c.bw);
+                        const uint32_t th = std::min(c.bh, c.height - y * c.bh);
+                        for (uint32_t tr = 0; tr < th; ++tr)
+                            std::memcpy(c.rgba + ((uint64_t(z) * c.height + y * c.bh + tr) * c.width + x * c.bw) * 4,
+                                        texels + tr * c.bw * 4, tw * 4);
+                    }
+                }
+                if (local_bad) c.bad->fetch_add(local_bad, std::memory_order_relaxed);
+            }, &ctx);
+            invalid += bad.load(std::memory_order_relaxed);
+        } else {
+            invalid += astc_decode_image(linear.data() + levels[k].offset, w, h, layers,
                                          bw, bh, srgb, rgba.data() + out[k].offset);
+        }
+    }
     linear.swap(rgba);
     levels.swap(out);
     const uint64_t spent = plat::monotonic_ns() - t0;
@@ -264,8 +309,11 @@ void upload_texture(VkCommandBuffer cb, const Texture& t, GpuImage& img, uint64_
     // NX_NO_UPLOAD_GUARD=1 too; bisecting).
     static const bool narrow = std::getenv("NX_R11G11B10_NARROW") != nullptr;
     bool widen = !narrow && t.format == 0x3f && img.format == VK_FORMAT_R16G16B16A16_SFLOAT && !img.alpha_from_r;
-    std::vector<uint8_t> linear;
-    std::vector<VkBufferImageCopy> copies;
+    static thread_local std::vector<uint8_t> linear;
+    static thread_local std::vector<VkBufferImageCopy> copies;
+    if (linear.capacity() > (8ull << 20)) std::vector<uint8_t>().swap(linear);
+    else linear.clear();
+    copies.clear();
     uint32_t layers = img.view_type == VK_IMAGE_VIEW_TYPE_3D ? std::max(1u, t.depth) : img.layers;
     if (img.alpha_from_r) {  // R8 -> RGBA8 (255, 255, 255, R), level 0; CPU-written, so packed rows
         const uint64_t row_stride = t.stride ? uint64_t(t.stride) : uint64_t(img.width);

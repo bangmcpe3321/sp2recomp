@@ -1,9 +1,13 @@
 // time:u / time:a / time:s: clocks, time zone, and the shared memory the SDK reads the clocks from.
 #include <chrono>
+#include <charconv>
 #include <cstdlib>
 #include <ctime>
+#include <optional>
+#include <stdexcept>
 
 #include "ipc.h"
+#include <nx/festival_clock.h>
 
 namespace nx {
 
@@ -12,11 +16,38 @@ namespace {
 // UUID of the steady clock source (any constant works; the SDK compares system clock time points against it).
 constexpr uint64_t kSourceLo = 0x4E58525443524543ull, kSourceHi = 0x484144455354494Dull;
 
+int64_t steady_seconds() { return int64_t(system_tick() / 19200000); }
+
+// A local festival test can start the guest clock in an archived event's window.
+// The host clock and steady clock are never changed; restart to select another time.
+const std::optional<int64_t>& guest_clock_offset() {
+    static const std::optional<int64_t> offset = []() -> std::optional<int64_t> {
+        const char* value = std::getenv("NX_GUEST_UNIX_TIME");
+        if (!value || !*value) return std::nullopt;
+        int64_t seconds = 0;
+        const char* end = value + std::strlen(value);
+        auto parsed = std::from_chars(value, end, seconds);
+        const char* delivery = std::getenv("NX_BCAT_ROOT");
+        const char* data = std::getenv("RECOMPLAUNCHER_DATA");
+        const char* peer = std::getenv("NX_LAN_PEER");
+        if (parsed.ec != std::errc{} || parsed.ptr != end || *value < '0' || *value > '9' ||
+            seconds < 0 || seconds > 4102444800ll || !delivery || !*delivery || !data || !*data || (peer && *peer))
+            throw std::runtime_error("NX_GUEST_UNIX_TIME requires Unix seconds in [0,4102444800], NX_BCAT_ROOT, isolated RECOMPLAUNCHER_DATA and no NX_LAN_PEER");
+        log("time: guest-only epoch %lld; host clock unchanged; use an isolated save", (long long)seconds);
+        return seconds - steady_seconds();
+    }();
+    return offset;
+}
+
 int64_t unix_now() {
+    if (const auto& offset = guest_clock_offset()) return *offset + steady_seconds();
     return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
-int64_t steady_seconds() { return int64_t(system_tick() / 19200000); }
+int64_t system_clock_offset() {
+    if (const auto& offset = guest_clock_offset()) return *offset;
+    return unix_now() - steady_seconds();
+}
 
 // Portable UTC <-> calendar helpers (MSVC and bionic spell these differently).
 void utc_tm(time_t t, std::tm& out) {
@@ -60,7 +91,7 @@ std::shared_ptr<KSharedMemory> time_shared_memory() {
             st<uint64_t>(p + 0x18 + k * 0x18, kSourceHi);
         }
         // Local (0x38) and network (0x80) system clocks: {s64 offset; {s64 time_point; uuid}}
-        int64_t offset = unix_now() - steady_seconds();
+        int64_t offset = system_clock_offset();
         for (uint64_t base : {0x38ull, 0x80ull})
             for (int k = 0; k < 2; k++) {
                 uint64_t v = p + base + 8 + k * 0x20;
@@ -78,7 +109,7 @@ std::shared_ptr<Service> system_clock() {
     auto s = std::make_shared<Service>("ISystemClock");
     s->cmds[0] = [](IpcCtx& c) { c.push<int64_t>(unix_now()); return 0u; };  // GetCurrentTime
     s->cmds[2] = [](IpcCtx& c) {                                              // GetSystemClockContext
-        c.push<int64_t>(unix_now() - steady_seconds());
+        c.push<int64_t>(system_clock_offset());
         c.push<int64_t>(0);
         c.push<uint64_t>(kSourceLo);
         c.push<uint64_t>(kSourceHi);
@@ -170,5 +201,7 @@ ServiceRegistrar r_time_a("time:a", [] { auto s = std::make_shared<Service>("tim
 ServiceRegistrar r_time_s("time:s", [] { auto s = std::make_shared<Service>("time:s"); time_static(*s); return s; });
 
 }  // namespace
+
+bool guest_festival_clock_enabled() { return guest_clock_offset().has_value(); }
 
 }  // namespace nx

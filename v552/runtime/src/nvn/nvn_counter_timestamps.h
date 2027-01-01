@@ -9,6 +9,7 @@
 namespace nx::nvn {
 using namespace nx::vk;
 uint32_t vk_queue_family();
+bool pass_is_batched();
 namespace {
 constexpr uint32_t kCounterQueries=4096;
 struct CounterDestination { uint8_t* destination; uint64_t value; bool publish=true; };
@@ -146,9 +147,10 @@ bool counter_timestamp_report(VkCommandBuffer cb,uint32_t type,uint8_t* destinat
     batch.reports.push_back({destination,value});
     return true;
 }
-// Prepare outside rendering, then begin/end a query around each render-pass
-// segment. A reset/report closes the current pass first; another draw reopens it
-// with retained attachments. This avoids per-draw query overhead and query nesting.
+// Prepare outside rendering, then begin/end occlusion queries inside the active
+// render pass whenever the pool is already reset on this command buffer.
+// Eliminates ~300+ redundant render-pass breaks and ALL_COMMANDS GPU barriers per frame
+// on Splatoon 2's ink-coverage ResetCounter/Draw/ReportCounter loops.
 void counter_occlusion_prepare(VkCommandBuffer cb) {
     if (!g_samples_recording || !occlusion_counters_supported()) return;
     auto& batch=g_counter_batches[cb];
@@ -179,6 +181,12 @@ void counter_occlusion_begin_pass(VkCommandBuffer cb) {
     batch.samples_open=int(query);
     batch.samples_operations.push_back({SamplesOperation::Segment,query});
 }
+void counter_occlusion_ensure_active(VkCommandBuffer cb) {
+    if (!g_samples_recording || !occlusion_counters_supported()) return;
+    auto& batch=g_counter_batches[cb];
+    if (batch.samples_open>=0) return;
+    counter_occlusion_begin_pass(cb);
+}
 void counter_occlusion_end_pass(VkCommandBuffer cb) {
     auto found=g_counter_batches.find(cb);
     if (found==g_counter_batches.end() || found->second.samples_open<0) return;
@@ -186,18 +194,30 @@ void counter_occlusion_end_pass(VkCommandBuffer cb) {
     p_vkCmdEndQuery(cb,batch.samples_pool,uint32_t(batch.samples_open));
     batch.samples_open=-1;
 }
+bool counter_samples_scope_active() { return g_samples_recording; }
 bool counter_occlusion_pass_active(VkCommandBuffer cb) {
     auto found=g_counter_batches.find(cb);
     return found!=g_counter_batches.end() && found->second.samples_open>=0;
 }
 void counter_samples_reset(VkCommandBuffer cb,uint32_t type) {
     if (type!=1) return;
-    draw_end_rendering(cb); // ends any prior query before changing the counter scope
     g_samples_recording=occlusion_counters_supported();
-    if (!g_samples_recording) return;
+    if (!g_samples_recording) {
+        draw_end_rendering(cb);
+        return;
+    }
     auto& batch=g_counter_batches[cb];
+    if (!batch.samples_prepared || pass_is_batched()) {
+        draw_end_rendering(cb); // vkCmdResetQueryPool must run outside a render pass
+        batch.samples_operations.push_back({SamplesOperation::Reset});
+        counter_occlusion_prepare(cb);
+        return;
+    }
+    if (batch.samples_open>=0) {
+        p_vkCmdEndQuery(cb,batch.samples_pool,uint32_t(batch.samples_open));
+        batch.samples_open=-1;
+    }
     batch.samples_operations.push_back({SamplesOperation::Reset});
-    counter_occlusion_prepare(cb);
 }
 bool counter_samples_report(VkCommandBuffer cb,uint8_t* destination) {
     if (!g_samples_recording || !occlusion_counters_supported()) {
@@ -205,8 +225,13 @@ bool counter_samples_report(VkCommandBuffer cb,uint8_t* destination) {
         if (warnings++<4) log("nvn/vk: sample counter reported without a supported reset scope; destination left unchanged");
         return true;
     }
-    draw_end_rendering(cb); // completes this query segment before the report marker
     auto& batch=g_counter_batches[cb];
+    if (pass_is_batched()) {
+        draw_end_rendering(cb);
+    } else if (batch.samples_open>=0) {
+        p_vkCmdEndQuery(cb,batch.samples_pool,uint32_t(batch.samples_open));
+        batch.samples_open=-1;
+    }
     const size_t before=batch.reports.size();
     const bool timestamp=counter_timestamp_report(cb,0,destination,0) && batch.reports.size()>before;
     const uint32_t report=uint32_t(batch.samples_destinations.size());
@@ -256,9 +281,9 @@ void counter_queries_collect(VkCommandBuffer cb,const std::vector<WriteBack>* pe
             uint8_t* destination=batch.reports[k].destination;
             if (!batch.reports[k].publish || counter_destination_overlaps(destination,pending_write_backs)) continue;
             const uint64_t counter[2]={batch.reports[k].value,g_counter_clock.nanoseconds(ticks[k],now)};
-            std::memcpy(batch.reports[k].destination,counter,sizeof counter);
-            replay::dedup_invalidate(batch.reports[k].destination,sizeof counter);
-            replay::written_cpu_write(batch.reports[k].destination,sizeof counter);
+            std::memcpy(destination,counter,sizeof counter);
+            replay::dedup_invalidate(destination,sizeof counter);
+            replay::written_cpu_write(destination,sizeof counter);
         }
     } else {
         static unsigned warnings=0;

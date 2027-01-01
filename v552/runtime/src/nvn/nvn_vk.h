@@ -65,7 +65,15 @@ extern std::atomic<uint64_t> g_image_live_count;
 extern std::atomic<uint64_t> g_pipelines_alive;
 
 VkDevice vk_device();
+PFN_vkGetDeviceProcAddr vk_device_proc();
+bool vk_dynamic_pipeline_state();
+const uint8_t* mapped_upload_bytes(VkBuffer,uint64_t offset,uint64_t bytes);
+// Optional device capability only; this does not enable a game rendering effect.
+bool vk_ray_queries();
+bool vk_native_reflection_features(); // enabled capture/derivative prerequisites; not an effect-completion flag
+bool vk_native_vertex_robustness(); // robustness2 enabled with buffer alignment <= 256
 bool vk_depth_clip_control();
+bool vk_mirror_clamp_to_edge(); // VK_KHR_sampler_mirror_clamp_to_edge enabled on this device
 // The core features the device was created with (all the GPU has): depthClamp, depthBiasClamp, depthBounds, ...
 const VkPhysicalDeviceFeatures& vk_features();
 uint64_t compact_uniform_alignment(); // 0 unless robustness2 was enabled and queried bounds are safe
@@ -80,6 +88,9 @@ uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags want);
 GpuImage* image_of(uint64_t texture);
 // Metadata-only observation under GPU lock; never resolve, restore or retain an image.
 const GpuImage* inspect_cached_image(uint64_t texture);
+// GPU lock held. Pin only the currently resolved native allocation. No lookup
+// mutation, allocation, restore or guest-object retention; empty on mismatch.
+std::shared_ptr<GpuImage> reflection_image_owner(uint64_t texture,const GpuImage* expected);
 // GPU lock held. Spill only before recording a submit; restore before returning
 // any image to a caller. Contents are preserved, never expired solely on age.
 void maintain_image_residency();
@@ -148,14 +159,20 @@ constexpr VkBufferUsageFlags kUploadUsage =
     VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
 Upload upload_alloc(uint64_t size, uint64_t align);
 uint64_t upload_capacity(); // PATCH-SYNC-UPLOAD-STAGING: actual sync buffer or async ring
+// Diagnostic provenance only; no allocator policy is changed.
+uint64_t upload_overwrite_generation();
+bool upload_submit_unwrapped();
+void upload_note_overwrite();
 uint64_t upload_bytes_used();
 // nvn_frames.cpp: a buffer of its own for one big texture upload, freed when the submit being recorded retires.
 Upload staging_alloc(uint64_t size);
 // nvn_pipeline_cache.cpp: the on-disk pipeline cache, and the cost of what the replay creates (logged per window).
 VkPipelineCache pipeline_cache();
+std::array<VkPipelineCache, 4> pipeline_library_caches(VkPipelineCache shared);
 bool pipeline_cache_loaded();
 bool pipeline_cache_persisted();
 void pipeline_cache_save();
+std::string pipeline_cache_file_stamp();
 void note_pipeline_created(uint64_t ns);
 void note_astc_decoded(uint64_t ns);
 void creation_log(uint64_t frames);
@@ -200,12 +217,16 @@ void frame_init(VkCommandPool pool, uint32_t family, VkBuffer ring, uint8_t* rin
 VkCommandBuffer frame_begin(bool replay);  // NX_ASYNC_GPU, replay: submits with write-backs retired first
 VkSemaphore frame_acquire_semaphore();
 VkSemaphore frame_rendered_semaphore(uint32_t image);
-void frame_submit(VkSemaphore wait, VkSemaphore signal, std::vector<WriteBack> write_backs, bool wait_done);
+// False: incomplete submission; queued parts drained and unqueued commands abandoned.
+bool frame_submit(VkSemaphore wait, VkSemaphore signal, std::vector<WriteBack> write_backs, bool wait_done);
 void frame_wait_all();
 void synchronous_chunks_log(); // Lifetime counters only; no waits or Vulkan calls.
 uint64_t frame_upload_used();
 uint64_t frame_ring_size();  // the slots' upload ring (0: synchronous submits, no ring)
 uint64_t frame_completed();  // the serial of the last retired submit (for free_retired_images)
+uint64_t frame_pending_serial(); // next whole submit; 0 when no command buffer is recording
+void frame_legacy_begin(); // legacy CB successfully begun, GPU lock held
+void frame_legacy_retire(bool completed); // actual fence success, or reset unqueued CB
 Upload frame_upload_alloc(uint64_t size, uint64_t align);
 VkDescriptorSet frame_descriptor_set(VkDescriptorSetLayout layout);
 // Pipelined: a submit with dispatches is split after the last one; its first part is queued at once and carries the
@@ -245,6 +266,7 @@ bool frame_dump_due(uint64_t presents);  // NX_DUMP_FRAMES / NX_DUMP_AT, or a du
 // slot 0: the game's window texture; slot 1: the swapchain image (NX_DUMP_SC=1)
 bool frame_dump_record(VkCommandBuffer cb, GpuImage& img, int slot = 0);
 void frame_dump_write(const GpuImage& img, uint64_t frame, int slot = 0, const char* suffix = nullptr);
+void frame_dump_write_to(const GpuImage& img, uint64_t frame, int slot, const char* suffix, const char* directory);
 bool debug_snapshots_pending();  // NX_SNAP_*: this submit recorded snapshots (it is then waited for)
 
 // nvn_draw.cpp: replays one draw-related command; ends the render pass it may have open when asked.
@@ -334,6 +356,7 @@ void rdoc_capture_end(uint64_t frame);    // after the frame's submit
 void frame_sig_flush(uint64_t presents);  // NX_FRAME_SIG=1: the frame's draw signature, logged (nvn_draw_trace.cpp)
 void debug_snapshot(VkCommandBuffer cb, GpuImage& img, uint64_t draw);
 void debug_snapshot(VkCommandBuffer cb, GpuImage& img, uint64_t draw, const std::string& name);  // NX_SNAP_PASSES
+bool debug_snapshot_to(VkCommandBuffer cb,GpuImage& img,uint64_t draw,const std::string& directory,const std::string& name);
 // NX_SNAP_PASSES=<frames>:<n> (nvn_debug.cpp): which passes to probe. <frames> is one frame number or a
 // comma/range list ("6483,6486,6490", "6480-6500"); <n> probes every n-th pass of each. Unset: nothing is probed.
 bool debug_snap_frame(uint64_t frame);
@@ -346,7 +369,8 @@ int debug_snap_max_per_frame();
 // right after the pass began (its target before the pass), true: after the frame's last pass ended (pass k finished).
 void debug_snapshot_pass(VkCommandBuffer cb, GpuImage* colour, GpuImage* dimg, uint64_t draw, uint64_t k,
                          bool at_end);
-void debug_snapshots_write();  // nvn_pipeline.cpp: before an image is freed
+void debug_snapshots_write();  // draw_end_submit: only after the complete submission fence
+void debug_snapshots_discard(); // only after referenced commands retired or abandoned
 
 // nvn_atlas_probe.cpp: NX_ATLAS_PROBE=1 records, per GUEST texture handle, whether it was ever a colour target and
 // whether it was ever sampled, then reports the handles that are sampled but never rendered -- the missing surfaces
@@ -377,6 +401,11 @@ namespace replay {
 void dedup_reset();  // nvn_dedup.cpp
 bool written_separate();         // nvn_written.cpp (nvn_draw_state.h)
 uint64_t written_bind_count();   // nvn_written.cpp: written_bind calls so far (a dispatch bound storage it writes)
+bool written_upload_overlaps(VkBuffer buffer, uint64_t offset, uint64_t bytes); // includes writable padding
+uint64_t written_untracked_count(); // storage whose native writable bounds cannot be established
+bool written_untracked_present();
+void written_count_untracked();
+void written_track_storage(VkDescriptorBufferInfo info); // conservative descriptor bounds; no readonly inference
 void trace_nan_write_back(const uint8_t* from, const uint8_t* to, uint64_t size);  // nvn_draw_trace.cpp
 }
 

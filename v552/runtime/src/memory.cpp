@@ -6,6 +6,9 @@
 #include <nx/runtime.h>
 
 #include "platform.h"
+#if defined(_WIN32)
+#include "kernel_region_reservation.h"
+#endif
 
 namespace nx {
 
@@ -19,6 +22,7 @@ namespace {
 std::mutex g_vm_lock;
 std::map<uint64_t, VmInfo> g_vm;  // start -> block (non-overlapping; gaps are free)
 uint64_t g_kernel_next = kKernelBase;
+uint64_t g_kernel_base = kKernelBase;
 
 void reserve(uint64_t addr, uint64_t size, const char* what) {
     if (!plat::reserve(addr, size))
@@ -74,7 +78,22 @@ void memory_init() {
               (unsigned long long)kAliasBase, (unsigned long long)kAliasSize);
     g_stack_base = reserve_shifted(kStackBase, kStackSize, "stack");
     if (!g_stack_base) fatal("cannot reserve the stack range at any candidate base");
+#if defined(_WIN32)
+    // Only the kernel allocator creates pointers into this reservation. Lower
+    // fallback bases remain above the modules and below the original upper
+    // bound used by legacy pointer validation. Never overwrite an occupied map.
+    g_kernel_base = kernel_region::choose(kKernelBase,kKernelSize,kModuleBase+0x20000000,
+        kKernelBase+kKernelSize,{{{kModuleBase,0x20000000},{kHeapBase,kHeapMax},
+                                 {g_alias_base,kAliasSize},{g_stack_base,kStackSize}}},
+        [](uint64_t base,uint64_t size){return plat::reserve(base,size);});
+    if(!g_kernel_base)fatal("cannot reserve kernel at any safe candidate base (%llx first, %llx bytes)",
+        (unsigned long long)kKernelBase,(unsigned long long)kKernelSize);
+    if(g_kernel_base!=kKernelBase)log("memory: kernel range moved to %llx (+%llx): preferred %llx unavailable",
+        (unsigned long long)g_kernel_base,(unsigned long long)kKernelSize,(unsigned long long)kKernelBase);
+    g_kernel_next=g_kernel_base;
+#else
     reserve(kKernelBase, kKernelSize, "kernel");
+#endif
     // The thunk range only names HLE functions: calls to it are dispatched by address (loader.cpp) and nothing is ever
     // mapped, read or run there, so a host mapping already in it is harmless. On a POCO F6 (Android 15, Adreno 735,
     // Xiaomi 24069PC21G) something sat at 0x6F00000000 and this was fatal: the app closed as soon as the game started.
@@ -102,7 +121,8 @@ uint64_t kernel_alloc(uint64_t size, uint64_t align) {
     std::lock_guard lk(g_vm_lock);
     uint64_t a = (g_kernel_next + align - 1) & ~(align - 1);
     size = (size + 0xFFF) & ~0xFFFull;
-    if (a + size > kKernelBase + kKernelSize) fatal("kernel region exhausted");
+    if (a < g_kernel_base || a > g_kernel_base + kKernelSize || size > g_kernel_base + kKernelSize - a)
+        fatal("kernel region exhausted");
     g_kernel_next = a + size;
     if (!commit(a, size)) fatal("kernel_alloc commit failed");
     return a;

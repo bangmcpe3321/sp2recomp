@@ -109,6 +109,13 @@ public:
         }catch(...){close();return false;}
     }
     uint32_t count()const{return count_;}
+    std::vector<std::string> keys()const{
+        static const char hex[]="0123456789abcdef";std::vector<std::string> result;
+        result.reserve(count_);
+        for(uint32_t i=0;i<count_;++i){auto value=u64(data_+64+size_t(i)*32);std::string key(16,'0');
+            for(int n=15;n>=0;--n){key[n]=hex[value&15];value>>=4;}result.push_back(std::move(key));}
+        return result;
+    }
 private:
     template<class Copy> bool read_payload(const std::string& hash,Copy copy)const{
         if(!data_||hash.size()!=16)return false;

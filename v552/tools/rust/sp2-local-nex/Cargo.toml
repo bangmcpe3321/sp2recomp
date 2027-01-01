@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 sp2recomp contributors
+
+[package]
+name = "sp2-local-nex"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Standalone zero-dependency local NEX PRUDPLite v1 / RMC server for Splatoon 2"
+
+[[bin]]
+name = "sp2-local-nex"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
